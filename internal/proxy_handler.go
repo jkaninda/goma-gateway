@@ -18,7 +18,10 @@
 package internal
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -44,6 +47,7 @@ type responseRecorder struct {
 	skipBuffer  bool
 	request     *http.Request
 	policies    []ResponseHeader
+	errors      []middlewares.RouteError // interceptor conditions, consulted on Flush
 }
 
 // newResponseRecorder creates a new responseRecorder
@@ -119,6 +123,40 @@ func (rec *responseRecorder) flushHeaders() {
 	}
 }
 
+func (rec *responseRecorder) Flush() {
+	if !rec.wroteHeader {
+		rec.WriteHeader(rec.statusCode)
+	}
+	if rec.intercept && !rec.skipBuffer {
+		if ok, _, _ := middlewares.ShouldIntercept(rec.statusCode, rec.errors); ok {
+			return
+		}
+		rec.skipBuffer = true
+		rec.flushBufferedResponse()
+	}
+	_ = http.NewResponseController(rec.ResponseWriter).Flush()
+}
+
+// FlushError is the error-returning form used by http.ResponseController.
+func (rec *responseRecorder) FlushError() error {
+	rec.Flush()
+	return nil
+}
+
+func (rec *responseRecorder) Unwrap() http.ResponseWriter {
+	return rec.ResponseWriter
+}
+
+func (rec *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(rec.ResponseWriter).Hijack()
+}
+
+func dropRepresentationHeaders(h http.Header) {
+	for _, k := range []string{"Content-Encoding", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-MD5", "Digest", "Repr-Digest", "Content-Disposition"} {
+		h.Del(k)
+	}
+}
+
 func (rec *responseRecorder) flushBufferedResponse() {
 	rec.flushHeaders()
 	rec.ResponseWriter.Header().Del("Content-Length")
@@ -162,6 +200,7 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 
 		intercept := p.Enabled && len(p.Errors) > 0
 		rec := newResponseRecorder(w, r, intercept, p.headers)
+		rec.errors = p.Errors
 		rec.Header().Set(RequestIDHeader, requestID)
 		method := r.Method
 
@@ -175,6 +214,11 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 				p.VisitorTracker.AddVisitor(ip, r.UserAgent())
 			}
 		}
+
+		// The proxy picks the backend below this handler; a holder in the context
+		// is the only way its choice can come back up to the event and the log.
+		selected := &selectedBackend{}
+		r = r.WithContext(context.WithValue(r.Context(), CtxSelectedBackend, selected))
 
 		upstreamStart := time.Now()
 		next.ServeHTTP(rec, r)
@@ -234,6 +278,7 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 				Country:     country,
 				UA:          r.UserAgent(),
 				RefererHost: refererHost(r.Referer()),
+				Backend:     selected.endpoint,
 			})
 		}
 
@@ -256,8 +301,8 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 			p.appendCustomLogFields(&logFields, r)
 		}
 
-		if val := r.Context().Value(CtxSelectedBackend); val != nil {
-			logFields = append(logFields, "backend", val)
+		if selected.endpoint != "" {
+			logFields = append(logFields, "backend", selected.endpoint)
 		}
 
 		if debugMode {
@@ -289,6 +334,11 @@ func (p *ProxyMiddleware) handleResponseInterception(rec *responseRecorder, w ht
 		}
 		// Flush headers before responding with error
 		rec.flushHeaders()
+		// The upstream body is discarded, so the headers that describe it must
+		// go too: a gzip Content-Encoding over the gateway's plain error page is
+		// a corrupt response, and a validator or range would point at a body the
+		// client never receives.
+		dropRepresentationHeaders(w.Header())
 		if serveFile {
 			middlewares.RespondWithErrorHTML(w, r, rec.statusCode, messageOrFile, p.Origins, contentType, messageOrFile)
 			return true
