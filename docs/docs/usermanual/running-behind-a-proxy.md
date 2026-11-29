@@ -145,6 +145,7 @@ The rules below apply unchanged: an empty trusted list still disables the featur
 * If `enabled` is `false`, Goma will **ignore all forwarding headers** and use the request’s direct remote address.
 * **`trustedProxies` must not be empty.** With an empty list, or with an entry that is not a valid IP or CIDR, the gateway logs `Failed to initialize proxy configuration` at startup and ignores all forwarding headers, because there would be nothing to distinguish a proxy from a client that simply sends the header itself.
 * The client IP is taken from the **rightmost** entry of the chain that is not one of your own proxies. The leftmost entry is whatever the original caller wrote there, so it is never trusted.
+* Backends receive the resolved client only: `X-Forwarded-For` and `X-Real-IP` both carry that one address, never the proxy or CDN edge Goma connected from. A backend that trusts Goma's address as its proxy therefore reads the real client, without having to list your CDN's ranges as well.
 * `X-Forwarded-Proto` and `X-Forwarded-Scheme` follow the same rule. Read from an untrusted source they would let a caller declare a plaintext request to be TLS, which turns off the HTTPS redirect and the `Secure` flag on session cookies.
 
 > **Behind a TLS-terminating load balancer, this section is required.** Without
