@@ -90,12 +90,23 @@ func TestCountryHeader(t *testing.T) {
 		}
 	})
 
-	t.Run("off leaves request headers alone", func(t *testing.T) {
+	t.Run("off still strips a forged header", func(t *testing.T) {
 		withCountry(t, false, resolveDE)
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Header.Set("X-Goma-Country", "US")
-		if got, _ := upstreamCountry(t, req); got != "US" {
-			t.Fatalf("got %q, want the untouched US", got)
+		if got, ok := upstreamCountry(t, req); ok {
+			t.Fatalf("forged header reached the upstream: %q", got)
+		}
+	})
+
+	t.Run("off strips a forged header on websocket upgrades", func(t *testing.T) {
+		withCountry(t, false, resolveDE)
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("X-Goma-Country", "US")
+		if got, ok := upstreamCountry(t, req); ok {
+			t.Fatalf("forged header reached the upstream: %q", got)
 		}
 	})
 }

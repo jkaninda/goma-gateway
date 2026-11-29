@@ -178,8 +178,9 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 		// client-forged country unchanged.
 		var country string
 		countryResolved := false
+		// Stripped even when the feature is off: upstreams trust this header because it comes from the gateway.
+		r.Header.Del(CountryHeader)
 		if countryHeaderOn {
-			r.Header.Del(CountryHeader)
 			country, countryResolved = resolveCountry(ip), true
 			if country != "" {
 				r.Header.Set(CountryHeader, country)
