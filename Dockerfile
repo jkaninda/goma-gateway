@@ -1,7 +1,7 @@
 ########################
 # Builder Stage
 ########################
-FROM golang:1.27.2 AS build
+FROM golang:1.27.4 AS build
 
 WORKDIR /app
 
@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 ########################
 # Final Stage
 ########################
-FROM alpine:3.24.2
+FROM alpine:3.24.4
 
 ENV TZ=UTC
 

@@ -31,6 +31,7 @@ You can configure the gateway using the following options:
 * **`analytics`**: Per-request event stream published to Redis.
 * **`geoip`**: Path to a MaxMind-format database used for country resolution.
 * **`strictSlash`** (`boolean`, default: `true`): When enabled, the router matches a path with or without a trailing slash.
+* **`allowPathParameters`** (`boolean`, default: `true`): Allows Servlet-style path parameters (`;jsessionid=...`, matrix parameters) in request paths. Servlet containers such as Tomcat and Jetty strip these parameters before resolving dot segments, so `/x/..;/admin` means `/admin` to them. To keep middlewares scoped to `/admin` in force, the gateway resolves a parameter on an empty, `.` or `..` segment the same way before routing, and forwards the resolved path: `/foo/..;bar/baz` becomes `/baz`. Parameters on ordinary segments (`/page;jsessionid=1`) are forwarded unchanged. Note that `^/admin(/.*)?$` does not match `/admin;/secret`, which a Servlet upstream serves as `/admin/secret`. Prefer start-anchored patterns such as `/admin`, or set this to `false` to reject any path containing `;` (including `%3B`) with `400 Bad Request`. Applied at startup.
 * **`debug`** (`boolean`, default: `false`): Enables debug mode. Also enabled when `log.level` is `debug` or `trace`.
 * **`routes`**: The list of routes. See [Route](route.md).
 
@@ -356,7 +357,7 @@ These options apply to the internal HTTP client used by the gateway for outbound
 |-------------------------|--------|---------|------------------------------------------------------------------------------------------|
 | `insecureSkipVerify`    | `bool` | `false` | Disables backend TLS certificate verification for **every** route; when `true`, a route cannot turn verification back on. |
 | `forceAttemptHTTP2`     | `bool` | `true`  | Enables HTTP/2 support when available from the upstream server.                          |
-| `disableCompression`    | `bool` | `false` | Disables automatic gzip compression for proxied requests.                                |
+| `disableCompression`    | `bool` | `false` | Stops the upstream transport from asking backends for gzip when the client sent no `Accept-Encoding` (and transparently decoding it). It does not compress client responses: use the [`compress`](../middlewares/compression.md) middleware for that. |
 | `maxIdleConns`          | `int`  | `512`   | Maximum number of idle (keep-alive) connections allowed across all hosts.                |
 | `maxIdleConnsPerHost`   | `int`  | `256`   | Maximum number of idle connections maintained per backend host.                          |
 | `maxConnsPerHost`       | `int`  | `256`   | Maximum number of concurrent connections per host.                                       |
