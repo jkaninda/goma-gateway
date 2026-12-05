@@ -211,15 +211,17 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 
 		if isWebSocketRequest(r) || isSSE(r) {
 			upstreamStart := time.Now()
+			defer func() {
+				p.observe(r, cw, observation{
+					status:   cw.statusCode(),
+					reqBytes: requestBytes(r, body) + cw.in.Load(),
+					duration: cw.sinceStart(startTime),
+					upstream: cw.sinceStart(upstreamStart),
+					ip:       ip, country: country, countryResolved: countryResolved,
+					backend: selected.endpoint, stream: true,
+				})
+			}()
 			next.ServeHTTP(cw, r)
-			p.observe(r, cw, observation{
-				status:   cw.statusCode(),
-				reqBytes: requestBytes(r, body) + cw.in.Load(),
-				duration: cw.sinceStart(startTime),
-				upstream: cw.sinceStart(upstreamStart),
-				ip:       ip, country: country, countryResolved: countryResolved,
-				backend: selected.endpoint, stream: true,
-			})
 			return
 		}
 
@@ -229,8 +231,23 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 		rec.Header().Set(RequestIDHeader, requestID)
 
 		upstreamStart := time.Now()
+		var upstream time.Duration
+
+		defer func() {
+			if upstream == 0 {
+				upstream = time.Since(upstreamStart)
+			}
+			p.observe(r, cw, observation{
+				status:   rec.statusCode,
+				reqBytes: requestBytes(r, body),
+				duration: time.Since(startTime),
+				upstream: upstream,
+				ip:       ip, country: country, countryResolved: countryResolved,
+				backend: selected.endpoint,
+			})
+		}()
 		next.ServeHTTP(rec, r)
-		upstream := time.Since(upstreamStart) // backend round-trip (excludes gateway pre/post work)
+		upstream = time.Since(upstreamStart) // backend round-trip (excludes gateway pre/post work)
 
 		// Log core request info
 		logFields := []any{
@@ -260,17 +277,7 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 			logFields = append(logFields, debugFields...)
 
 		}
-		// The buffered body is only sent here, so the response is measured after this.
-		intercepted := intercept && !rec.skipBuffer && p.handleResponseInterception(rec, cw, r)
-		p.observe(r, cw, observation{
-			status:   rec.statusCode,
-			reqBytes: requestBytes(r, body),
-			duration: time.Since(startTime),
-			upstream: upstream,
-			ip:       ip, country: country, countryResolved: countryResolved,
-			backend: selected.endpoint,
-		})
-		if intercepted {
+		if intercept && !rec.skipBuffer && p.handleResponseInterception(rec, cw, r) {
 			prometheusMetrics.GatewayTotalErrorsIntercepted.WithLabelValues(p.Name, strconv.Itoa(rec.statusCode)).Inc()
 		}
 		logProxyResponse(rec.statusCode, "Proxied request", logFields...)

@@ -71,6 +71,80 @@ func TestSSEStreamIsCountedWhenItEnds(t *testing.T) {
 	}
 }
 
+func TestProxiedSSEIsCountedWhenTheClientHangsUp(t *testing.T) {
+	captureEvents(t)
+	const msg = "data: tick\n\n"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for {
+			if _, err := io.WriteString(w, msg); err != nil {
+				return
+			}
+			http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}))
+	t.Cleanup(backend.Close)
+	pr := &ProxyRoute{name: "r", backends: Backends{{Endpoint: backend.URL}}}
+	gw := httptest.NewServer((&ProxyMiddleware{Name: "r"}).Wrap(pr.ProxyHandler()))
+	t.Cleanup(gw.Close)
+
+	req, _ := http.NewRequest(http.MethodGet, gw.URL+"/api/stream", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 3*len(msg))
+	if _, err := io.ReadFull(resp.Body, got); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	e := nextEvent(t)
+	if !e.Stream || e.RespBytes < int64(len(got)) {
+		t.Fatalf("event = stream %v, %d bytes; want a stream of at least the %d bytes read", e.Stream, e.RespBytes, len(got))
+	}
+}
+
+func TestAbortedDownloadIsStillRecorded(t *testing.T) {
+	captureEvents(t)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := make([]byte, 32<<10)
+		for {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}))
+	t.Cleanup(backend.Close)
+	pr := &ProxyRoute{name: "r", backends: Backends{{Endpoint: backend.URL}}}
+	gw := httptest.NewServer((&ProxyMiddleware{Name: "r"}).Wrap(pr.ProxyHandler()))
+	t.Cleanup(gw.Close)
+
+	resp, err := http.Get(gw.URL + "/big.iso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if e := nextEvent(t); e.Stream || e.RespBytes < 64<<10 {
+		t.Fatalf("event = stream %v, %d bytes; want a plain request of at least the 64 KiB read", e.Stream, e.RespBytes)
+	}
+}
+
 func TestWebSocketTrafficIsCountedBothWays(t *testing.T) {
 	captureEvents(t)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
