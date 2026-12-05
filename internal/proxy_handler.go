@@ -42,7 +42,6 @@ type responseRecorder struct {
 	intercept   bool
 	wroteHeader bool
 	bodySize    int64
-	written     int64 // total response body bytes handed to the client (all write paths)
 	maxBodySize int64
 	skipBuffer  bool
 	request     *http.Request
@@ -95,7 +94,6 @@ func (rec *responseRecorder) Write(data []byte) (int, error) {
 	if !rec.wroteHeader {
 		rec.WriteHeader(rec.statusCode)
 	}
-	rec.written += int64(len(data)) // all data passed to Write is eventually sent to the client
 
 	if !rec.intercept || rec.skipBuffer {
 		return rec.ResponseWriter.Write(data)
@@ -186,11 +184,6 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 				r.Header.Set(CountryHeader, country)
 			}
 		}
-
-		if isWebSocketRequest(r) || isSSE(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
 		if val := r.Context().Value(CtxRequestStartTime); val != nil {
 			startTime = val.(time.Time)
 		}
@@ -198,18 +191,14 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 			requestID = val.(string)
 		}
 
-		intercept := p.Enabled && len(p.Errors) > 0
-		rec := newResponseRecorder(w, r, intercept, p.headers)
-		rec.errors = p.Errors
-		rec.Header().Set(RequestIDHeader, requestID)
+		// Counted outside the recorder, so an intercepted error page is measured as sent.
+		cw := &countingWriter{ResponseWriter: w}
+		body := countRequestBody(r)
 		method := r.Method
 
-		// Metrics
 		if p.enableMetrics {
 			logger.Debug("Metrics collection started")
 			prometheusMetrics.GatewayTotalRequests.WithLabelValues(p.Name, method).Inc()
-
-			// Update real-time visitors gauge
 			if p.VisitorTracker != nil {
 				p.VisitorTracker.AddVisitor(ip, r.UserAgent())
 			}
@@ -220,67 +209,28 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 		selected := &selectedBackend{}
 		r = r.WithContext(context.WithValue(r.Context(), CtxSelectedBackend, selected))
 
+		if isWebSocketRequest(r) || isSSE(r) {
+			upstreamStart := time.Now()
+			next.ServeHTTP(cw, r)
+			p.observe(r, cw, observation{
+				status:   cw.statusCode(),
+				reqBytes: requestBytes(r, body) + cw.in.Load(),
+				duration: cw.sinceStart(startTime),
+				upstream: cw.sinceStart(upstreamStart),
+				ip:       ip, country: country, countryResolved: countryResolved,
+				backend: selected.endpoint, stream: true,
+			})
+			return
+		}
+
+		intercept := p.Enabled && len(p.Errors) > 0
+		rec := newResponseRecorder(cw, r, intercept, p.headers)
+		rec.errors = p.Errors
+		rec.Header().Set(RequestIDHeader, requestID)
+
 		upstreamStart := time.Now()
 		next.ServeHTTP(rec, r)
 		upstream := time.Since(upstreamStart) // backend round-trip (excludes gateway pre/post work)
-
-		// Resolve the client country once (GeoIP), shared by the header, the metric
-		// and the event; the raw IP is used only here and then dropped. Empty when no
-		// GeoIP database is configured or the address doesn't resolve.
-		emitEvent := analytics != nil && analytics.sampled()
-		if !countryResolved && (p.enableMetrics || emitEvent) {
-			country = resolveCountry(ip)
-		}
-
-		if p.enableMetrics {
-			duration := time.Since(startTime).Seconds()
-			statusStr := strconv.Itoa(rec.statusCode)
-			prometheusMetrics.GatewayResponseStatus.WithLabelValues(statusStr, p.Name, method).Inc()
-			prometheusMetrics.GatewayRequestDuration.WithLabelValues(p.Name, method).Observe(duration)
-
-			// Bandwidth + upstream split.
-			reqBytes := r.ContentLength
-			if reqBytes < 0 {
-				reqBytes = 0
-			}
-			prometheusMetrics.GatewayRequestBytes.WithLabelValues(p.Name, method).Add(float64(reqBytes))
-			prometheusMetrics.GatewayResponseBytes.WithLabelValues(p.Name, method).Add(float64(rec.written))
-			prometheusMetrics.GatewayUpstreamDuration.WithLabelValues(p.Name).Observe(upstream.Seconds())
-			if country != "" {
-				prometheusMetrics.GatewayRequestsByCountry.WithLabelValues(p.Name, country).Inc()
-			}
-
-			logger.Debug("Metrics recorded",
-				"status", statusStr,
-				"duration", duration,
-			)
-
-		}
-
-		if emitEvent {
-			reqBytes := r.ContentLength
-			if reqBytes < 0 {
-				reqBytes = 0
-			}
-			analytics.emit(&AnalyticsEvent{
-				Ts:          time.Now().UnixMilli(),
-				Gateway:     analytics.gatewayID,
-				Route:       p.Name,
-				Host:        r.Host,
-				Method:      method,
-				Status:      rec.statusCode,
-				Path:        r.URL.Path,
-				ReqBytes:    reqBytes,
-				RespBytes:   rec.written,
-				DurationMs:  time.Since(startTime).Milliseconds(),
-				UpstreamMs:  upstream.Milliseconds(),
-				VID:         visitorID(ip, r.UserAgent()),
-				Country:     country,
-				UA:          r.UserAgent(),
-				RefererHost: refererHost(r.Referer()),
-				Backend:     selected.endpoint,
-			})
-		}
 
 		// Log core request info
 		logFields := []any{
@@ -310,17 +260,80 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 			logFields = append(logFields, debugFields...)
 
 		}
-		// Handle response interception
-		if intercept && !rec.skipBuffer {
-			if p.handleResponseInterception(rec, w, r) {
-				prometheusMetrics.GatewayTotalErrorsIntercepted.WithLabelValues(p.Name, strconv.Itoa(rec.statusCode)).Inc()
-				logProxyResponse(rec.statusCode, "Proxied request", logFields...)
-				return
-			}
+		// The buffered body is only sent here, so the response is measured after this.
+		intercepted := intercept && !rec.skipBuffer && p.handleResponseInterception(rec, cw, r)
+		p.observe(r, cw, observation{
+			status:   rec.statusCode,
+			reqBytes: requestBytes(r, body),
+			duration: time.Since(startTime),
+			upstream: upstream,
+			ip:       ip, country: country, countryResolved: countryResolved,
+			backend: selected.endpoint,
+		})
+		if intercepted {
+			prometheusMetrics.GatewayTotalErrorsIntercepted.WithLabelValues(p.Name, strconv.Itoa(rec.statusCode)).Inc()
 		}
 		logProxyResponse(rec.statusCode, "Proxied request", logFields...)
 	})
 }
+
+type observation struct {
+	status             int
+	reqBytes           int64
+	duration, upstream time.Duration
+	ip, country        string
+	countryResolved    bool
+	backend            string
+	stream             bool
+}
+
+func (p *ProxyMiddleware) observe(r *http.Request, cw *countingWriter, o observation) {
+	emitEvent := analytics != nil && analytics.sampled()
+
+	if !o.countryResolved && (p.enableMetrics || emitEvent) {
+		o.country = resolveCountry(o.ip)
+	}
+	respBytes := cw.out.Load()
+
+	if p.enableMetrics {
+		statusStr := strconv.Itoa(o.status)
+		prometheusMetrics.GatewayResponseStatus.WithLabelValues(statusStr, p.Name, r.Method).Inc()
+		// A stream's lifetime is not a request duration and would swamp the histograms.
+		if !o.stream {
+			prometheusMetrics.GatewayRequestDuration.WithLabelValues(p.Name, r.Method).Observe(o.duration.Seconds())
+			prometheusMetrics.GatewayUpstreamDuration.WithLabelValues(p.Name).Observe(o.upstream.Seconds())
+		}
+		prometheusMetrics.GatewayRequestBytes.WithLabelValues(p.Name, r.Method).Add(float64(o.reqBytes))
+		prometheusMetrics.GatewayResponseBytes.WithLabelValues(p.Name, r.Method).Add(float64(respBytes))
+		if o.country != "" {
+			prometheusMetrics.GatewayRequestsByCountry.WithLabelValues(p.Name, o.country).Inc()
+		}
+		logger.Debug("Metrics recorded", "status", statusStr, "duration", o.duration.Seconds())
+	}
+
+	if emitEvent {
+		analytics.emit(&AnalyticsEvent{
+			Ts:          time.Now().UnixMilli(),
+			Gateway:     analytics.gatewayID,
+			Route:       p.Name,
+			Host:        r.Host,
+			Method:      r.Method,
+			Status:      o.status,
+			Path:        r.URL.Path,
+			ReqBytes:    o.reqBytes,
+			RespBytes:   respBytes,
+			DurationMs:  o.duration.Milliseconds(),
+			UpstreamMs:  o.upstream.Milliseconds(),
+			VID:         visitorID(o.ip, r.UserAgent()),
+			Country:     o.country,
+			UA:          r.UserAgent(),
+			RefererHost: refererHost(r.Referer()),
+			Backend:     o.backend,
+			Stream:      o.stream,
+		})
+	}
+}
+
 func (p *ProxyMiddleware) handleResponseInterception(rec *responseRecorder, w http.ResponseWriter, r *http.Request) bool {
 	if ok, messageOrFile, serveFile := middlewares.ShouldIntercept(rec.statusCode, p.Errors); ok {
 		logger.Debug("Response intercepted",

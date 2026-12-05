@@ -55,6 +55,9 @@ type AnalyticsEvent struct {
 	// Backend is the endpoint a multi-backend route sent the request to, so a canary's
 	// share and errors can be told from the stable release's. Empty for a single backend.
 	Backend string `json:"backend,omitempty"`
+	// Stream marks an SSE or WebSocket request: its durations are time to the response start,
+	// and its bytes cover the whole stream.
+	Stream bool `json:"stream,omitempty"`
 }
 
 // analyticsEmitter is a non-blocking Redis-Stream writer. It never blocks or
