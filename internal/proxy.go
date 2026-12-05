@@ -642,10 +642,17 @@ func (b Backends) evaluateOperator(op OperatorType, actualValue, expectedValue s
 	}
 }
 
-// newReverseProxy builds a single-host reverse proxy that shares the pooled
-// copy buffers. Every construction site goes through here so none can forget.
 func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
-	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.BufferPool = responseBufferPool
-	return rp
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(target)
+			r.Out.Host = r.In.Host
+			for _, h := range forwardedSet {
+				if v := r.In.Header.Values(h); len(v) > 0 {
+					r.Out.Header[h] = append([]string(nil), v...)
+				}
+			}
+		},
+		BufferPool: responseBufferPool,
+	}
 }

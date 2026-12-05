@@ -44,6 +44,7 @@ var (
 
 	// countryHeaderOn turns CountryHeader on. Read from GeoIPConfig at startup, like the database itself.
 	countryHeaderOn bool
+	forwardedSet    = []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"}
 
 	// resolveCountry is geoCountry, swappable so tests need no .mmdb fixture.
 	resolveCountry = geoCountry
