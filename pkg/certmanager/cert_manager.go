@@ -1081,19 +1081,40 @@ func (cm *CertManager) addCertificateInfo(domain string, certInfo *CertificateIn
 // AddCertificates adds multiple certificates to the shared custom-cert pool.
 func (cm *CertManager) AddCertificates(certs []tls.Certificate) {
 	logger.Debug("Adding certificates to cert-manager", "certs", len(certs))
-	for _, cert := range certs {
-		commonName, sanNames, err := getCertificateDetails(&cert)
+	pool := customCertPool(certs)
+	cm.mu.Lock()
+	for domain, certInfo := range pool {
+		cm.customCerts[domain] = certInfo
+	}
+	cm.mu.Unlock()
+	logger.Debug("Certificates added to cert-manager", "count", len(certs))
+}
+
+// ReplaceCertificates makes certs the whole shared custom-cert pool, so a host whose certificate left the configuration falls back to its provider.
+func (cm *CertManager) ReplaceCertificates(certs []tls.Certificate) {
+	pool := customCertPool(certs)
+	cm.mu.Lock()
+	cm.customCerts = pool
+	cm.mu.Unlock()
+	logger.Debug("Custom certificates replaced", "certs", len(certs), "hosts", len(pool))
+}
+
+// Later certificates win a host, matching the precedence loadTLS orders them in.
+func customCertPool(certs []tls.Certificate) map[string]*CertificateInfo {
+	pool := make(map[string]*CertificateInfo)
+	for i := range certs {
+		certInfo, err := createCertificateInfo(&certs[i])
 		if err != nil {
+			logger.Error("Error creating certificate info", "error", err)
 			continue
 		}
-		allDomains := append([]string{commonName}, sanNames...)
-		for _, domain := range allDomains {
+		for _, domain := range certInfo.Domains {
 			if domain != "" {
-				cm.AddCertificate(domain, &cert)
+				pool[domain] = certInfo
 			}
 		}
 	}
-	logger.Debug("Certificates added to cert-manager", "count", len(certs))
+	return pool
 }
 
 // Certificates returns a merged map of every certificate known to the manager

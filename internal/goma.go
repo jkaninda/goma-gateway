@@ -201,8 +201,11 @@ func (g *Goma) Initialize() error {
 	if err != nil {
 		return err
 	}
+	if certManager != nil {
+		// Replace, not merge: a reload must drop a certificate removed from the config, even when none are left.
+		certManager.ReplaceCertificates(certs)
+	}
 	if ok {
-		certManager.AddCertificates(certs)
 		logger.Debug("TLS certificates loaded", "count", len(certs))
 	}
 

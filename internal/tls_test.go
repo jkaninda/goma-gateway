@@ -68,7 +68,7 @@ func servedCertificate(t *testing.T, g *Goma, host string) []byte {
 	if err != nil {
 		t.Fatalf("init tls: %v", err)
 	}
-	cm.AddCertificates(certs)
+	cm.ReplaceCertificates(certs)
 	cert, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: host})
 	if err != nil || cert == nil {
 		t.Fatalf("no certificate served for %s: %v", host, err)
