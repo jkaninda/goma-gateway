@@ -29,7 +29,8 @@ client.
   without Redis, the gateway logs a warning and leaves analytics off. If Redis is
   configured but not reachable yet when the gateway starts, analytics still
   starts: events are sent as soon as Redis comes up.
-- Write failures never affect requests. They are logged at most once a minute,
+- Events still buffered at shutdown are written before the gateway exits.
+- Write failures never affect requests. Each batch write gives up after 2 seconds. They are logged at most once a minute,
   recovery is logged once, and lost events are counted in
   `gateway_analytics_events_dropped_total` (see
   [Monitoring](./monitoring.md)).

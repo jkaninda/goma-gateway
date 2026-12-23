@@ -40,6 +40,8 @@ type Router interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 	// Stop releases the router's background work. Called on shutdown.
 	Stop() error
+	// UseRedisVisitorStore moves the visitor gauge to Redis once it becomes reachable.
+	UseRedisVisitorStore()
 }
 
 type router struct {
@@ -70,6 +72,12 @@ func (r *router) Stop() error {
 	return r.visitors.Stop() // nil-safe when metrics are disabled
 }
 
+func (r *router) UseRedisVisitorStore() {
+	if r.visitors != nil && middlewares.RedisClient != nil {
+		r.visitors.UseStore(NewRedisStore(middlewares.RedisClient))
+	}
+}
+
 // newVisitorTracker builds the gateway's single visitor tracker, backed by Redis
 // when one is configured so replicas report one shared number.
 func newVisitorTracker(m Monitoring) *VisitorTracker {
@@ -77,7 +85,7 @@ func newVisitorTracker(m Monitoring) *VisitorTracker {
 		return nil
 	}
 	var store VisitorStore = NewMemoryStore()
-	if redisBased && middlewares.RedisClient != nil {
+	if redisBased.Load() && middlewares.RedisClient != nil {
 		store = NewRedisStore(middlewares.RedisClient)
 	}
 	return NewVisitorTracker(Config{

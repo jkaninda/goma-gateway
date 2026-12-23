@@ -20,6 +20,7 @@ package internal
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jkaninda/goma-gateway/internal/metrics"
@@ -49,7 +50,8 @@ var (
 	// resolveCountry is geoCountry, swappable so tests need no .mmdb fixture.
 	resolveCountry = geoCountry
 
-	redisBased       = false
+	// redisBased is true once Redis answered; the Redis watcher flips it after a late start.
+	redisBased       atomic.Bool
 	stopChan         = make(chan struct{})
 	reloaded         = false
 	webAddress       = "[::]:8080"

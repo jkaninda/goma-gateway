@@ -76,7 +76,13 @@ type analyticsEmitter struct {
 	failedSince time.Time
 	lastErrLog  time.Time
 	failedCount int
+	stop        chan struct{}
+	done        chan struct{}
+	stopOnce    sync.Once
 }
+
+// analyticsWriteTimeout bounds one batch write; a variable so tests can shorten it.
+var analyticsWriteTimeout = analyticsWriteTimeoutDefault
 
 // analytics is the package-global emitter, nil unless initAnalytics enabled it.
 var analytics *analyticsEmitter
@@ -88,6 +94,11 @@ const (
 	defaultAnalyticsMaxLen = int64(1_000_000)
 	// analyticsErrorLogInterval bounds how often a failing stream is logged.
 	analyticsErrorLogInterval = time.Minute
+	// analyticsWriteTimeoutDefault bounds one batch write, so a hung Redis can't stall the sender.
+	analyticsWriteTimeoutDefault = 2 * time.Second
+	// analyticsCloseTimeout bounds the final write at shutdown.
+	analyticsCloseTimeout = 3 * time.Second
+	analyticsBatchSize    = 256
 	// Drop reasons, the values of gateway_analytics_events_dropped_total{reason}.
 	dropBufferFull   = "buffer_full"
 	dropRedisError   = "redis_error"
@@ -112,7 +123,7 @@ func initAnalytics(cfg AnalyticsConfig) {
 		logger.Warn("Analytics enabled but Redis is not configured; analytics disabled")
 		return
 	}
-	if !redisBased {
+	if !redisBased.Load() {
 		logger.Warn("Analytics enabled but Redis is not reachable yet; events will be sent once it is")
 	}
 	analytics = &analyticsEmitter{
@@ -122,6 +133,8 @@ func initAnalytics(cfg AnalyticsConfig) {
 		gatewayID: cfg.gatewayIdentifier(),
 		client:    middlewares.RedisClient,
 		ch:        make(chan *AnalyticsEvent, 8192),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 		dropped: func(reason string, n int) {
 			prometheusMetrics.GatewayAnalyticsEventsDropped.WithLabelValues(reason).Add(float64(n))
 		},
@@ -182,82 +195,159 @@ func (a *analyticsEmitter) flushResult(err error, n int, now time.Time) {
 
 // run batches events and pipelines XADDs with an approximate MAXLEN cap. Errors
 // never reach a user request: they are counted and logged (see flushResult).
+// On stop it writes whatever is still buffered, then returns.
 func (a *analyticsEmitter) run() {
-	ctx := context.Background()
-	batch := make([]*AnalyticsEvent, 0, 256)
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		pipe := a.client.Pipeline()
-		queued := 0
-		for _, e := range batch {
-			b, err := json.Marshal(e)
-			if err != nil {
-				a.drop(dropMarshalError, 1)
-				continue
-			}
-			queued++
-			pipe.XAdd(ctx, &redis.XAddArgs{
-				Stream: a.stream,
-				MaxLen: a.maxLen,
-				Approx: true,
-				Values: map[string]any{"e": b},
-			})
-		}
-		if queued > 0 {
-			_, err := pipe.Exec(ctx)
-			a.flushResult(err, queued, time.Now())
-		}
-		batch = batch[:0]
-	}
+	defer close(a.done)
+	batch := make([]*AnalyticsEvent, 0, analyticsBatchSize)
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
 		case e := <-a.ch:
 			batch = append(batch, e)
-			if len(batch) >= 256 {
-				flush()
+			if len(batch) >= analyticsBatchSize {
+				batch = a.flush(batch)
 			}
 		case <-t.C:
-			flush()
+			batch = a.flush(batch)
+		case <-a.stop:
+			for drained := false; !drained; {
+				select {
+				case e := <-a.ch:
+					batch = append(batch, e)
+					if len(batch) >= analyticsBatchSize {
+						batch = a.flush(batch)
+					}
+				default:
+					drained = true
+				}
+			}
+			a.flush(batch)
+			return
 		}
 	}
 }
 
+// flush writes one batch in a single pipeline and returns the emptied batch.
+func (a *analyticsEmitter) flush(batch []*AnalyticsEvent) []*AnalyticsEvent {
+	if len(batch) == 0 {
+		return batch
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), analyticsWriteTimeout)
+	defer cancel()
+	pipe := a.client.Pipeline()
+	queued := 0
+	for _, e := range batch {
+		b, err := json.Marshal(e)
+		if err != nil {
+			a.drop(dropMarshalError, 1)
+			continue
+		}
+		queued++
+		pipe.XAdd(ctx, &redis.XAddArgs{
+			Stream: a.stream,
+			MaxLen: a.maxLen,
+			Approx: true,
+			Values: map[string]any{"e": b},
+		})
+	}
+	if queued > 0 {
+		_, err := pipe.Exec(ctx)
+		a.flushResult(err, queued, time.Now())
+	}
+	return batch[:0]
+}
+
+// closeAnalytics stops the emitter after it writes what is still buffered,
+// waiting at most timeout. Safe to call when analytics is off.
+func closeAnalytics(timeout time.Duration) {
+	a := analytics
+	if a == nil || a.stop == nil {
+		return
+	}
+	a.stopOnce.Do(func() { close(a.stop) })
+	select {
+	case <-a.done:
+	case <-time.After(timeout):
+		logger.Warn("Timed out writing the last analytics events at shutdown")
+	}
+}
+
 var (
-	saltMu  sync.Mutex
-	saltDay string
-	saltVal string
+	saltMu         sync.Mutex
+	saltDay        string
+	saltVal        string
+	saltShared     bool // saltVal is the day's salt read from Redis
+	saltRetryAt    time.Time
+	saltRefreshing bool
 )
+
+// saltRetryInterval is how often a gateway holding a local fallback salt asks
+// Redis for the shared one again.
+const saltRetryInterval = 30 * time.Second
 
 // dailySalt returns a salt that is stable for the UTC day and shared across all
 // gateways (SETNX into Redis), so the same visitor gets the same VID on every
 // edge gateway that day — correct cross-gateway unique counting — while a new
-// day's salt makes VIDs unlinkable across days (no long-term tracking). Cached
-// in-process; touches Redis once per day.
+// day's salt makes VIDs unlinkable across days (no long-term tracking).
+//
+// If Redis can't be read, a local salt is used and Redis is retried in the
+// background every saltRetryInterval until the shared salt is found, so one
+// failed read doesn't split this gateway's visitor ids from the others' for
+// the rest of the day.
 func dailySalt() string {
-	day := time.Now().UTC().Format("2006-01-02")
+	now := time.Now().UTC()
+	day := now.Format("2006-01-02")
 	saltMu.Lock()
 	defer saltMu.Unlock()
 	if saltDay == day && saltVal != "" {
+		if !saltShared && !saltRefreshing && middlewares.RedisClient != nil && !now.Before(saltRetryAt) {
+			saltRefreshing = true
+			saltRetryAt = now.Add(saltRetryInterval)
+			go refreshSharedSalt(day, saltVal)
+		}
 		return saltVal
 	}
 	buf := make([]byte, 16)
 	_, _ = rand.Read(buf)
 	cand := hex.EncodeToString(buf)
-	if middlewares.RedisClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		key := "goma:analytics:salt:" + day
-		_ = middlewares.RedisClient.SetNX(ctx, key, cand, 48*time.Hour).Err()
-		if v, err := middlewares.RedisClient.Get(ctx, key).Result(); err == nil && v != "" {
-			cand = v
-		}
+	shared := false
+	if v, ok := sharedSalt(day, cand); ok {
+		cand, shared = v, true
 	}
-	saltDay, saltVal = day, cand
+	saltDay, saltVal, saltShared = day, cand, shared
+	saltRetryAt = now.Add(saltRetryInterval)
 	return cand
+}
+
+// sharedSalt stores cand as the day's salt unless one exists, and returns the
+// salt Redis holds. ok is false when Redis is not configured or can't be read.
+func sharedSalt(day, cand string) (string, bool) {
+	client := middlewares.RedisClient
+	if client == nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	key := "goma:analytics:salt:" + day
+	_ = client.SetNX(ctx, key, cand, 48*time.Hour).Err()
+	v, err := client.Get(ctx, key).Result()
+	if err != nil || v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+// refreshSharedSalt replaces a local fallback salt with the shared one once
+// Redis answers. Offering the local salt keeps it if this gateway is first.
+func refreshSharedSalt(day, local string) {
+	v, ok := sharedSalt(day, local)
+	saltMu.Lock()
+	defer saltMu.Unlock()
+	saltRefreshing = false
+	if ok && saltDay == day {
+		saltVal, saltShared = v, true
+	}
 }
 
 // visitorID hashes (dailySalt, IP, UA). The raw IP never leaves this function.

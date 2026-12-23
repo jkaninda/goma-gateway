@@ -84,6 +84,7 @@ func (g *Goma) Start() error {
 	}
 	// Watch providers for changes
 	go g.watchProvider(newRouter)
+	g.watchRedis()
 	// Start acme service
 	go startAutoCert(g.dynamicRoutes)
 	// Validate entrypoint
@@ -220,6 +221,8 @@ func (g *Goma) shutdown() error {
 	}
 	// stop TCP/UDP server
 	g.proxyServer.Stop()
+	// Write the analytics events still buffered, before Redis is closed.
+	closeAnalytics(analyticsCloseTimeout)
 	// Release router-owned background work (the visitor tracker), after the
 	// servers stop so nothing is still recording visitors.
 	if g.router != nil {

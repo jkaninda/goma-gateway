@@ -18,6 +18,7 @@
 package metrics
 
 import (
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -96,6 +97,11 @@ type PrometheusMetrics struct {
 	// Analytics events that never reached the Redis stream, by reason
 	// (buffer_full, redis_error, marshal_error).
 	GatewayAnalyticsEventsDropped *prometheus.CounterVec
+
+	// 1 when the configured Redis answers its health ping, 0 when it does not.
+	// Not registered here: RegisterRedisUp exports it only when Redis is configured.
+	GatewayRedisUp prometheus.Gauge
+	redisUpOnce    sync.Once
 }
 
 // NewPrometheusMetrics initializes and registers all Prometheus metrics for the
@@ -218,12 +224,21 @@ func NewPrometheusMetrics(startTime time.Time, stop <-chan struct{}) *Prometheus
 			},
 			[]string{labelReason},
 		),
+		GatewayRedisUp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gateway_redis_up",
+			Help: "Whether the configured Redis answers health pings (1) or not (0); absent when Redis is not configured",
+		}),
 	}
 
 	// Start background goroutine to track uptime until the stop signal is received.
 	go pm.trackUptime(startTime, stop)
 
 	return pm
+}
+
+// RegisterRedisUp exports gateway_redis_up. Safe to call more than once.
+func (pm *PrometheusMetrics) RegisterRedisUp() {
+	pm.redisUpOnce.Do(func() { prometheus.MustRegister(pm.GatewayRedisUp) })
 }
 
 // Continuously updates the uptime gauge
