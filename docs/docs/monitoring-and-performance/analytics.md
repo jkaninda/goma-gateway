@@ -26,7 +26,13 @@ client.
 - Requires Redis to be configured (the transport). It reuses the same Redis the
   gateway already uses for caching / distributed rate limiting (see
   [Distributed Instances](./distributed-instances.md)). If analytics is enabled
-  without Redis, the gateway logs a warning and leaves analytics off.
+  without Redis, the gateway logs a warning and leaves analytics off. If Redis is
+  configured but not reachable yet when the gateway starts, analytics still
+  starts: events are sent as soon as Redis comes up.
+- Write failures never affect requests. They are logged at most once a minute,
+  recovery is logged once, and lost events are counted in
+  `gateway_analytics_events_dropped_total` (see
+  [Monitoring](./monitoring.md)).
 
 > ⚠️ **Same Redis, same database.** The consumer must read from the exact Redis
 > **and database index** Goma writes to. If nothing appears downstream, check that
@@ -110,6 +116,7 @@ Alongside it, at `gateway` level:
 | `geoip.countryHeader` | `GOMA_GEOIP_COUNTRY_HEADER` | `false` | Send the client's ISO country code to every upstream in `X-Goma-Country`. A client-sent copy is always stripped; the header is omitted when the country is unknown. |
 | `redis.addr` | `GOMA_REDIS_ADDR` | — | Redis address (required for analytics). |
 | `redis.db` | `GOMA_REDIS_DB` | `0` | Redis database index (must match the consumer). |
+| `redis.connectTimeout` | `GOMA_REDIS_CONNECT_TIMEOUT` | `30s` | How long startup keeps retrying Redis before falling back to in-memory state. |
 
 A malformed `GOMA_ANALYTICS_SAMPLE` or `GOMA_ANALYTICS_MAXLEN` is logged and
 ignored, falling back to the configured value — a typo must not silently drop

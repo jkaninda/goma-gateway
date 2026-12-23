@@ -33,13 +33,14 @@ gateway:
     password: password       # Optional password for Redis authentication
     db: 0                    # Redis database index (default is 0)
     flushOnStartup: false  # Whether to flush Redis DB on startup (use with caution, default: false)
+    connectTimeout: 30s      # How long startup retries Redis before falling back to in-memory (default: 30s, "0" tries once)
     tls:                     # Optional: TLS is used only when all three are set
       clientCa: /path/to/ca.crt
       clientCert: /path/to/client.crt
       clientKey: /path/to/client.key
 ```
 
-`addr` and `password` accept `${VAR}` environment references. The environment variables `GOMA_REDIS_ADDR`, `GOMA_REDIS_PASSWORD`, and `GOMA_REDIS_DB` take precedence over the configuration file.
+`addr` and `password` accept `${VAR}` environment references. The environment variables `GOMA_REDIS_ADDR`, `GOMA_REDIS_PASSWORD`, `GOMA_REDIS_DB`, and `GOMA_REDIS_CONNECT_TIMEOUT` take precedence over the configuration file.
 
 ---
 
@@ -55,7 +56,7 @@ gateway:
 
 ### Notes
 
-* If Redis is not configured, or the gateway cannot connect to it at startup, rate limiting and caching fall back to in-memory state local to each instance, and a warning is logged.
+* At startup the gateway retries Redis with backoff for up to `connectTimeout` (default `30s`), so Redis starting at the same time as the gateway is picked up. If Redis is not configured, or still unreachable after that, rate limiting, caching and the visitor gauge fall back to in-memory state local to each instance until the gateway restarts, and a warning is logged. Analytics is the exception: it starts anyway and begins sending once Redis is reachable.
 * Redis must be reachable from all Gateway instances for consistent behavior.
 * Redis Sentinel and Redis Cluster are not supported; `addr` points to a single Redis endpoint.
 

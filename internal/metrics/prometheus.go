@@ -92,6 +92,10 @@ type PrometheusMetrics struct {
 	// Responses the compress middleware sent uncompressed, by route and reason
 	// (client_identity, content_type, too_small, already_encoded, ...).
 	GatewayCompressionSkipped *prometheus.CounterVec
+
+	// Analytics events that never reached the Redis stream, by reason
+	// (buffer_full, redis_error, marshal_error).
+	GatewayAnalyticsEventsDropped *prometheus.CounterVec
 }
 
 // NewPrometheusMetrics initializes and registers all Prometheus metrics for the
@@ -206,6 +210,13 @@ func NewPrometheusMetrics(startTime time.Time, stop <-chan struct{}) *Prometheus
 				Help: "Responses sent uncompressed by the compress middleware, labeled by route name and reason",
 			},
 			[]string{labelName, labelReason},
+		),
+		GatewayAnalyticsEventsDropped: promauto.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "gateway_analytics_events_dropped_total",
+				Help: "Analytics events that were not written to the Redis stream, labeled by reason",
+			},
+			[]string{labelReason},
 		),
 	}
 

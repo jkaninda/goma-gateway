@@ -30,7 +30,7 @@ func (g *Goma) initRedis() {
 
 	if err := g.gateway.Redis.InitRedis(); err != nil {
 		logger.Error("Redis initialization failed", "error", err)
-		logger.Warn("Falling back to in-memory rate limiting and caching")
+		logger.Warn("Falling back to in-memory rate limiting, caching and visitor tracking until restart")
 		return
 	}
 
