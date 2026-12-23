@@ -24,6 +24,7 @@ import (
 	"github.com/go-redis/redis_rate/v10"
 	goutils "github.com/jkaninda/go-utils"
 	"github.com/redis/go-redis/v9"
+	"time"
 )
 
 type Redis struct {
@@ -32,6 +33,11 @@ type Redis struct {
 	Password       string `yaml:"password"`
 	DB             int    `yaml:"db"`             // Redis database number (0–15)
 	FlushOnStartup bool   `yaml:"flushOnStartup"` // FlushOnStartup indicates whether to flush the Redis database on startup
+	// ConnectTimeout is how long startup keeps retrying to reach Redis before
+	// falling back to in-memory state, as a duration (default: 30s; "0" tries
+	// once). Covers Redis starting at the same time as the gateway.
+	// Env: GOMA_REDIS_CONNECT_TIMEOUT
+	ConnectTimeout string `yaml:"connectTimeout,omitempty"`
 	// TLS contains optional TLS configuration settings for Redis.
 	TLS RedisTLS `yaml:"tls,omitempty"`
 }
@@ -67,8 +73,8 @@ func (r *Redis) InitRedis() error {
 		TLSConfig: tlsConfig,
 	})
 
-	// Test connection
-	if err = RedisClient.Ping(ctx).Err(); err != nil {
+	// Test connection, retrying while Redis may still be starting up
+	if err = pingWithRetry(ctx, RedisClient, r.connectTimeout()); err != nil {
 		logger.Error("Failed to connect to Redis", "error", err)
 		return fmt.Errorf("failed to connect to redis: %w", err)
 	}
@@ -88,4 +94,55 @@ func (r *Redis) InitRedis() error {
 	}
 
 	return nil
+}
+
+// Startup retry tuning. Variables so tests can shorten them.
+var (
+	defaultRedisConnectTimeout = 30 * time.Second
+	redisRetryInitialBackoff   = 250 * time.Millisecond
+	redisRetryMaxBackoff       = 5 * time.Second
+)
+
+// connectTimeout resolves how long startup retries Redis: GOMA_REDIS_CONNECT_TIMEOUT
+// first, then redis.connectTimeout, then the default. An invalid value warns and
+// uses the default; a zero or negative one means a single attempt.
+func (r *Redis) connectTimeout() time.Duration {
+	raw := goutils.Env("GOMA_REDIS_CONNECT_TIMEOUT", r.ConnectTimeout)
+	if raw == "" {
+		return defaultRedisConnectTimeout
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		logger.Warn("Invalid Redis connectTimeout, using the default", "value", raw, "default", defaultRedisConnectTimeout)
+		return defaultRedisConnectTimeout
+	}
+	return d
+}
+
+// pingWithRetry pings Redis until it answers or timeout elapses, backing off
+// exponentially between attempts. It returns the last error on timeout.
+func pingWithRetry(ctx context.Context, client *redis.Client, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	backoff := redisRetryInitialBackoff
+	for attempt := 1; ; attempt++ {
+		err := client.Ping(ctx).Err()
+		if err == nil {
+			if attempt > 1 {
+				logger.Info("Redis is reachable", "attempts", attempt)
+			}
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := min(backoff, remaining)
+		logger.Warn("Redis not reachable yet, retrying", "error", err, "attempt", attempt, "retryIn", wait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		backoff = min(backoff*2, redisRetryMaxBackoff)
+	}
 }

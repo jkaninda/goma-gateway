@@ -216,6 +216,7 @@ gateway:
     password: ${REDIS_PASSWORD}
     db: 0
     flushOnStartup: false
+    connectTimeout: 30s   # retry Redis this long at startup before falling back to in-memory
 
   # --------------------------------------------------
   # Monitoring & Health Endpoints

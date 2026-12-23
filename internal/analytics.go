@@ -68,6 +68,14 @@ type analyticsEmitter struct {
 	gatewayID string
 	ch        chan *AnalyticsEvent
 	client    *redis.Client
+	// dropped counts events lost by reason; nil in tests that don't care.
+	dropped func(reason string, n int)
+	// failing tracks a run of failed flushes so errors are logged at most once
+	// per analyticsErrorLogInterval and recovery is logged once.
+	failing     bool
+	failedSince time.Time
+	lastErrLog  time.Time
+	failedCount int
 }
 
 // analytics is the package-global emitter, nil unless initAnalytics enabled it.
@@ -78,6 +86,12 @@ var analytics *analyticsEmitter
 const (
 	defaultAnalyticsStream = "goma:analytics"
 	defaultAnalyticsMaxLen = int64(1_000_000)
+	// analyticsErrorLogInterval bounds how often a failing stream is logged.
+	analyticsErrorLogInterval = time.Minute
+	// Drop reasons, the values of gateway_analytics_events_dropped_total{reason}.
+	dropBufferFull   = "buffer_full"
+	dropRedisError   = "redis_error"
+	dropMarshalError = "marshal_error"
 )
 
 // initAnalytics wires the emitter from the gateway's `analytics` configuration,
@@ -91,9 +105,15 @@ func initAnalytics(cfg AnalyticsConfig) {
 	if !cfg.analyticsEnabled() {
 		return
 	}
-	if !redisBased || middlewares.RedisClient == nil {
+	// Only a missing client disables analytics. A client whose startup ping
+	// failed is kept: go-redis reconnects on each command, so events start
+	// flowing as soon as Redis is reachable instead of never.
+	if middlewares.RedisClient == nil {
 		logger.Warn("Analytics enabled but Redis is not configured; analytics disabled")
 		return
+	}
+	if !redisBased {
+		logger.Warn("Analytics enabled but Redis is not reachable yet; events will be sent once it is")
 	}
 	analytics = &analyticsEmitter{
 		stream:    cfg.streamName(),
@@ -102,6 +122,9 @@ func initAnalytics(cfg AnalyticsConfig) {
 		gatewayID: cfg.gatewayIdentifier(),
 		client:    middlewares.RedisClient,
 		ch:        make(chan *AnalyticsEvent, 8192),
+		dropped: func(reason string, n int) {
+			prometheusMetrics.GatewayAnalyticsEventsDropped.WithLabelValues(reason).Add(float64(n))
+		},
 	}
 	go analytics.run()
 	logger.Info("Goma analytics enabled",
@@ -122,11 +145,43 @@ func (a *analyticsEmitter) emit(e *AnalyticsEvent) {
 	select {
 	case a.ch <- e:
 	default:
+		a.drop(dropBufferFull, 1)
+	}
+}
+
+func (a *analyticsEmitter) drop(reason string, n int) {
+	if a.dropped != nil && n > 0 {
+		a.dropped(reason, n)
+	}
+}
+
+// flushResult records the outcome of one flush: failures are logged at most
+// once per interval (a down Redis would otherwise log four times a second),
+// and the first success after a failure run is logged once with its total.
+func (a *analyticsEmitter) flushResult(err error, n int, now time.Time) {
+	if err == nil {
+		if a.failing {
+			logger.Info("Analytics stream writes recovered",
+				"stream", a.stream, "droppedEvents", a.failedCount, "downtime", now.Sub(a.failedSince).Round(time.Second))
+			a.failing, a.failedCount = false, 0
+		}
+		return
+	}
+	a.drop(dropRedisError, n)
+	if !a.failing {
+		a.failing, a.failedSince, a.failedCount = true, now, 0
+		a.lastErrLog = time.Time{}
+	}
+	a.failedCount += n
+	if now.Sub(a.lastErrLog) >= analyticsErrorLogInterval {
+		logger.Error("Failed to write analytics events to Redis",
+			"stream", a.stream, "error", err, "droppedEvents", a.failedCount)
+		a.lastErrLog = now
 	}
 }
 
 // run batches events and pipelines XADDs with an approximate MAXLEN cap. Errors
-// are swallowed — analytics never surfaces to a user request.
+// never reach a user request: they are counted and logged (see flushResult).
 func (a *analyticsEmitter) run() {
 	ctx := context.Background()
 	batch := make([]*AnalyticsEvent, 0, 256)
@@ -135,11 +190,14 @@ func (a *analyticsEmitter) run() {
 			return
 		}
 		pipe := a.client.Pipeline()
+		queued := 0
 		for _, e := range batch {
 			b, err := json.Marshal(e)
 			if err != nil {
+				a.drop(dropMarshalError, 1)
 				continue
 			}
+			queued++
 			pipe.XAdd(ctx, &redis.XAddArgs{
 				Stream: a.stream,
 				MaxLen: a.maxLen,
@@ -147,7 +205,10 @@ func (a *analyticsEmitter) run() {
 				Values: map[string]any{"e": b},
 			})
 		}
-		_, _ = pipe.Exec(ctx)
+		if queued > 0 {
+			_, err := pipe.Exec(ctx)
+			a.flushResult(err, queued, time.Now())
+		}
 		batch = batch[:0]
 	}
 	t := time.NewTicker(250 * time.Millisecond)
