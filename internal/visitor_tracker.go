@@ -39,6 +39,7 @@ import (
 // Visitors are keyed on the same daily-salted hash the analytics stream uses, so
 // no client IP is written to the store.
 type VisitorTracker struct {
+	storeMu    sync.RWMutex
 	store      VisitorStore
 	ttl        time.Duration
 	sweepEvery time.Duration
@@ -127,7 +128,7 @@ func (vt *VisitorTracker) GetVisitorCount(ctx context.Context) (int, error) {
 	if vt == nil {
 		return 0, nil
 	}
-	return vt.store.Count(ctx, time.Now().Add(-vt.ttl))
+	return vt.currentStore().Count(ctx, time.Now().Add(-vt.ttl))
 }
 
 // run owns the store: it batches queued ids into single writes, and on each tick
@@ -175,20 +176,20 @@ func (vt *VisitorTracker) write(ctx context.Context, ids []string) {
 	if len(ids) == 0 {
 		return
 	}
-	if err := vt.store.Touch(ctx, ids, time.Now()); err != nil {
+	if err := vt.currentStore().Touch(ctx, ids, time.Now()); err != nil {
 		logger.Error("visitorTracker:: Failed to record visitors", "error", err, "count", len(ids))
 	}
 }
 
 func (vt *VisitorTracker) sweep(ctx context.Context) {
 	cutoff := time.Now().Add(-vt.ttl)
-	if err := vt.store.Sweep(ctx, cutoff); err != nil {
+	if err := vt.currentStore().Sweep(ctx, cutoff); err != nil {
 		logger.Error("visitorTracker:: Sweep failed", "error", err)
 	}
 	if prometheusMetrics == nil {
 		return
 	}
-	count, err := vt.store.Count(ctx, cutoff)
+	count, err := vt.currentStore().Count(ctx, cutoff)
 	if err != nil {
 		logger.Error("visitorTracker:: Failed to count visitors", "error", err)
 		return
@@ -206,7 +207,27 @@ func (vt *VisitorTracker) Stop() error {
 		close(vt.stop)
 		<-vt.done
 	})
-	return vt.store.Close()
+	return vt.currentStore().Close()
+}
+
+func (vt *VisitorTracker) currentStore() VisitorStore {
+	vt.storeMu.RLock()
+	defer vt.storeMu.RUnlock()
+	return vt.store
+}
+
+// UseStore replaces the store and closes the previous one.
+func (vt *VisitorTracker) UseStore(s VisitorStore) {
+	if vt == nil || s == nil {
+		return
+	}
+	vt.storeMu.Lock()
+	old := vt.store
+	vt.store = s
+	vt.storeMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 }
 
 // MemoryStore keeps active visitors in process. Counts are per gateway instance,

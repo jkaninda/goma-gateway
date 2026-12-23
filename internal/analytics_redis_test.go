@@ -30,10 +30,12 @@ import (
 // along with the analytics emitter, after the test.
 func withRedisState(t *testing.T, client *redis.Client, based bool) {
 	t.Helper()
-	prevClient, prevBased, prevAnalytics := middlewares.RedisClient, redisBased, analytics
-	middlewares.RedisClient, redisBased, analytics = client, based, nil
+	prevClient, prevBased, prevAnalytics := middlewares.RedisClient, redisBased.Load(), analytics
+	middlewares.RedisClient, analytics = client, nil
+	redisBased.Store(based)
 	t.Cleanup(func() {
-		middlewares.RedisClient, redisBased, analytics = prevClient, prevBased, prevAnalytics
+		middlewares.RedisClient, analytics = prevClient, prevAnalytics
+		redisBased.Store(prevBased)
 	})
 }
 
@@ -87,15 +89,15 @@ func TestFlushResultCountsFailuresAndRecovers(t *testing.T) {
 	boom := errors.New("dial tcp: connection refused")
 
 	a.flushResult(boom, 10, start)
-	if !a.failing || a.lastErrLog != start {
+	if !a.failing || !a.lastErrLog.Equal(start) {
 		t.Fatalf("first failure not recorded/logged: failing=%v lastErrLog=%v", a.failing, a.lastErrLog)
 	}
 	a.flushResult(boom, 5, start.Add(time.Second))
-	if a.lastErrLog != start {
+	if !a.lastErrLog.Equal(start) {
 		t.Error("a second failure within the interval was logged again; it should be throttled")
 	}
 	a.flushResult(boom, 1, start.Add(analyticsErrorLogInterval+time.Second))
-	if a.lastErrLog == start {
+	if a.lastErrLog.Equal(start) {
 		t.Error("a failure after the interval was not logged")
 	}
 	if a.failedCount != 16 || drops[dropRedisError] != 16 {

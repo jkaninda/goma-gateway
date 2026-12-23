@@ -71,7 +71,12 @@ func (r *Redis) InitRedis() error {
 		Password:  goutils.Env("GOMA_REDIS_PASSWORD", goutils.ReplaceEnvVars(r.Password)),
 		DB:        goutils.EnvInt("GOMA_REDIS_DB", r.DB),
 		TLSConfig: tlsConfig,
+		// Honor per-call context deadlines (health pings, analytics writes).
+		ContextTimeoutEnabled: true,
 	})
+
+	// The limiter only wraps the client, so it is ready for a Redis that comes up later.
+	limiter = redis_rate.NewLimiter(RedisClient)
 
 	// Test connection, retrying while Redis may still be starting up
 	if err = pingWithRetry(ctx, RedisClient, r.connectTimeout()); err != nil {
@@ -80,9 +85,6 @@ func (r *Redis) InitRedis() error {
 	}
 
 	logger.Info("Successfully initialized Redis client")
-
-	// Initialize rate limiter
-	limiter = redis_rate.NewLimiter(RedisClient)
 
 	// Optionally flush DB
 	if r.FlushOnStartup {

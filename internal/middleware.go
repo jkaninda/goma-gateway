@@ -343,7 +343,7 @@ func applyHttpCacheMiddleware(route Route, mid Middleware, r *njia.Group) {
 	ttl := rule.MaxTtl * int64(time.Second)
 	maxStale := rule.MaxStale * int64(time.Second)
 
-	cache := middlewares.NewHttpCacheMiddleware(redisBased, time.Duration(ttl), mLimit)
+	cache := middlewares.NewHttpCacheMiddleware(redisBased.Load(), time.Duration(ttl), mLimit)
 
 	codes, err := util.ParseRanges(rule.ExcludedResponseCodes)
 	if err != nil {
@@ -357,7 +357,7 @@ func applyHttpCacheMiddleware(route Route, mid Middleware, r *njia.Group) {
 		Origins:                  route.corsOrigins(),
 		TTL:                      time.Duration(ttl),
 		MaxStale:                 time.Duration(maxStale),
-		RedisBased:               redisBased,
+		RedisBased:               redisBased.Load(),
 		DisableCacheStatusHeader: rule.DisableCacheStatusHeader,
 		ExcludedResponseCodes:    codes,
 		CacheableStatusCodes:     rule.CacheableStatusCodes,
@@ -411,7 +411,7 @@ func applyRateLimitMiddleware(mid Middleware, route Route, router *njia.Group) {
 			Burst:      rule.Burst,
 			Origins:    route.corsOrigins(),
 			Hosts:      route.Hosts,
-			RedisBased: redisBased,
+			RedisBased: redisBased.Load(),
 			PathBased:  len(mid.Paths) > 0,
 			Paths:      mid.Paths,
 			BanAfter:   rule.BanAfter,

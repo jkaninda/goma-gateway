@@ -56,7 +56,8 @@ gateway:
 
 ### Notes
 
-* At startup the gateway retries Redis with backoff for up to `connectTimeout` (default `30s`), so Redis starting at the same time as the gateway is picked up. If Redis is not configured, or still unreachable after that, rate limiting, caching and the visitor gauge fall back to in-memory state local to each instance until the gateway restarts, and a warning is logged. Analytics is the exception: it starts anyway and begins sending once Redis is reachable.
+* At startup the gateway retries Redis with backoff for up to `connectTimeout` (default `30s`), so Redis starting at the same time as the gateway is picked up. If Redis is still unreachable after that, rate limiting, caching and the visitor gauge fall back to in-memory state local to each instance, and a warning is logged. The gateway keeps checking Redis every 10 seconds and moves them to Redis as soon as it answers, without a restart. Analytics starts anyway and begins sending once Redis is reachable.
+* `gateway_redis_up` reports whether Redis answers (see [Monitoring](./monitoring.md)). Alert on it to catch an outage before rate limits or analytics drift.
 * Redis must be reachable from all Gateway instances for consistent behavior.
 * Redis Sentinel and Redis Cluster are not supported; `addr` points to a single Redis endpoint.
 
