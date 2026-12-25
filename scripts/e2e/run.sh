@@ -158,15 +158,16 @@ expect "no credentials is 401" 401 "$(code GET "$GATEWAY/private")"
 expect "wrong password is 401" 401 "$(code GET "$GATEWAY/private" -u admin:wrong)"
 expect "valid credentials is 200" 200 "$(code GET "$GATEWAY/private" -u admin:admin)"
 
-echo "==> Passive health: one dead backend of two"
+echo "==> Failover and passive health: one dead backend of two"
 failed=0
 for ((i = 0; i < 40; i++)); do
   [[ "$(code GET "$GATEWAY/failover")" == 200 ]] || failed=$((failed + 1))
 done
-if ((failed >= 1 && failed <= 2)); then
-  pass "dead backend ejected after $failed failed request(s) of 40"
+expect "no request of 40 fails" 0 "$failed"
+if grep -q "trying another.*$BACKEND_DEAD" "$WORK/gateway.log"; then
+  pass "request to the dead backend retried on the other one"
 else
-  fail "want 1-2 failed requests of 40 before ejection, got $failed"
+  fail "no retry logged for $BACKEND_DEAD"
 fi
 metric="gateway_backend_ejections_total{backend=\"$BACKEND_DEAD\"} 1"
 if body "$GATEWAY/metrics" | grep -qF "$metric"; then
