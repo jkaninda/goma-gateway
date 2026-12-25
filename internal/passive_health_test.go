@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,11 +164,12 @@ func TestSelectionSkipsEjectedBackend(t *testing.T) {
 	passiveBackendHealth.configure(1, time.Minute, true)
 	passiveBackendHealth.recordFailure("http://a:8080")
 
+	var next atomic.Uint32
 	for i := 0; i < 50; i++ {
 		if b := backends.SelectBackend(); b == nil || b.Endpoint != "http://b:8080" {
 			t.Fatalf("weighted selection picked %v, want http://b:8080", b)
 		}
-		if b := backends.getNextAvailableBackend(backends.availableBackendCount()); b == nil || b.Endpoint != "http://b:8080" {
+		if b := backends.getNextAvailableBackend(&next, backends.availableBackendCount()); b == nil || b.Endpoint != "http://b:8080" {
 			t.Fatalf("round-robin selection picked %v, want http://b:8080", b)
 		}
 	}
@@ -202,8 +204,8 @@ func TestSelectionIgnoresEjectionsWhenAllAreEjected(t *testing.T) {
 	}
 }
 
-// End to end: with one live and one dead backend, only the first maxFails
-// requests routed to the dead one fail, on every load-balancing strategy.
+// End to end: with one live and one dead backend, no request fails and the dead
+// one is still ejected, on every load-balancing strategy.
 func TestProxyFailsOverFromDeadBackend(t *testing.T) {
 	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -244,8 +246,8 @@ func TestProxyFailsOverFromDeadBackend(t *testing.T) {
 					failed++
 				}
 			}
-			if failed == 0 || failed > defaultPassiveMaxFails {
-				t.Fatalf("%d of 100 requests failed, want between 1 and %d", failed, defaultPassiveMaxFails)
+			if failed != 0 {
+				t.Fatalf("%d of 100 requests failed, want none", failed)
 			}
 			if got := ejections(t, dead) - before; got != 1 {
 				t.Fatalf("ejection metric rose by %v, want 1", got)

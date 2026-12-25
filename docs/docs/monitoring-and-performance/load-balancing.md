@@ -17,6 +17,7 @@ This ensures high availability, scalability, and optimal resource utilization in
 
 * **Round-Robin**: Evenly distributes incoming requests across available backends.
 * **Weighted**: Allocates traffic proportionally based on assigned weights.
+* **Failover**: A request that cannot connect to its backend is retried once on another one.
 * **Health Checks**: Backends that fail their health check are taken out of rotation until they pass again.
 * **Canary Routing**: Backends can also be selected by request attributes; see [Canary Deployment](../usermanual/canary-deployment.md).
 
@@ -85,7 +86,7 @@ gateway:
 ##  How It Works
 
 * **Round-Robin**
-  Goma cycles through the available backend endpoints in order, so each receives a similar number of requests.
+  Goma cycles through the available backend endpoints in order, so each receives a similar number of requests. Each route keeps its own position in the cycle, whatever the traffic on other routes.
 
 * **Weighted Distribution**
   As soon as one backend sets a `weight`, the route switches to weighted selection. Each request picks a backend at random with probability `weight / sum(weights)`, so over time a backend with weight `5` receives about 5× more traffic than one with weight `1`. A backend without a `weight` receives no traffic in this mode.
@@ -96,8 +97,22 @@ gateway:
 * **Passive Health Checks**
   Whether or not the route has a `healthCheck` block, the gateway watches live traffic. A backend that fails `maxFails` requests in a row (default `2`) at the connection level is ejected for `ejectFor` (default `10s`). See [Passive health checks](#passive-health-checks).
 
+* **Failover**
+  When no connection to the chosen backend can be made, the request is sent once more to another backend. See [Failover](#failover).
+
 * **Configuration Changes**
   Backends can be added or removed by reloading the configuration (file watch, providers, or the reload endpoint) without restarting the gateway.
+
+---
+
+## Failover
+
+On a route with several `backends`, a request that cannot connect to its backend (connection refused, connect timeout, DNS or TLS handshake failure) is retried once on another backend. The client only sees an error if that one fails too. There is nothing to configure.
+
+* Only requests that never reached a backend are retried, so no request is processed twice and every method is covered, `POST` included. If a connection was made and then dropped, or the backend was too slow to answer, the client gets the error.
+* The other backend is chosen by the route's own strategy. A backend with weight `0`, one that is down, or a canary that the request does not match is never used as a fallback.
+* A failed attempt still counts towards [passive health checks](#passive-health-checks), so a dead backend is ejected as usual.
+* Each retry is logged at `WARN`.
 
 ---
 

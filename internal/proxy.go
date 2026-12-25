@@ -60,10 +60,6 @@ func (pr *ProxyRoute) ProxyHandler() http.HandlerFunc {
 		if err != nil {
 			return
 		}
-		if sel, ok := r.Context().Value(CtxSelectedBackend).(*selectedBackend); ok {
-			sel.endpoint = endpoint
-		}
-
 		// Rewrite the request path if necessary
 		pr.rewritePath(r)
 
@@ -78,13 +74,16 @@ func (pr *ProxyRoute) ProxyHandler() http.HandlerFunc {
 		// share of the traffic for as long as it stays down.
 		proxy.ErrorHandler = ProxyErrorHandler
 		if endpoint != "" {
+			failover := &failoverTransport{RoundTripper: transport, route: pr, in: r}
+			failover.use(endpoint)
+			failover.attach(proxy)
 			proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
-				recordBackendFailure(req.Context(), endpoint, err)
+				recordBackendFailure(req.Context(), failover.endpoint, err)
 				ProxyErrorHandler(w, req, err)
 			}
 			// Any response, including a 500, means the endpoint is reachable.
 			proxy.ModifyResponse = func(*http.Response) error {
-				passiveBackendHealth.recordSuccess(endpoint)
+				passiveBackendHealth.recordSuccess(failover.endpoint)
 				return nil
 			}
 		}
@@ -387,7 +386,7 @@ func (pr *ProxyRoute) selectRoundRobin() (*Backend, *url.URL, error) {
 		return nil, nil, fmt.Errorf("no available backends for route=%s", pr.name)
 	}
 
-	backend := pr.backends.getNextAvailableBackend(availableCount)
+	backend := pr.backends.getNextAvailableBackend(&pr.roundRobin, availableCount)
 	if backend == nil {
 		return nil, nil, fmt.Errorf("no available backends for route=%s", pr.name)
 	}
@@ -500,12 +499,12 @@ func (b Backends) availableBackendCount() int {
 }
 
 // getNextAvailableBackend returns the next available backend using round-robin.
-func (b Backends) getNextAvailableBackend(availableCount int) *Backend {
+func (b Backends) getNextAvailableBackend(counter *atomic.Uint32, availableCount int) *Backend {
 	if availableCount == 0 {
 		return nil
 	}
 
-	index := atomic.AddUint32(&counter, 1) % uint32(availableCount)
+	index := counter.Add(1) % uint32(availableCount)
 	currentIndex := uint32(0)
 
 	var first *Backend

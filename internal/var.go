@@ -33,8 +33,6 @@ import (
 const defaultDNSCacheTTL = 5 * time.Minute
 
 var (
-	// counter is used for the round-robin load balancer.
-	counter uint32
 	// unavailableBackends keeps track of backend endpoints marked as unavailable.
 	unavailableBackends = newBackendHealth()
 	// passiveBackendHealth ejects endpoints that fail to answer, using live
