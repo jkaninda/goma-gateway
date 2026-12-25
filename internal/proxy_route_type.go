@@ -20,6 +20,7 @@ package internal
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"sync/atomic"
 )
 
 type ProxyRoute struct {
@@ -38,4 +39,6 @@ type ProxyRoute struct {
 	clientCerts     []tls.Certificate
 	networking      Networking
 	responseHeaders []ResponseHeader
+	// roundRobin is per route: a shared counter lets interleaved traffic pin a route to one backend.
+	roundRobin atomic.Uint32
 }
