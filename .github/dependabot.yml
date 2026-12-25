@@ -8,6 +8,25 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: weekly
+    groups:
+      # Docusaurus refuses to build when its packages are on different versions.
+      docusaurus:
+        patterns:
+          - "@docusaurus/*"
+      docs:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      docs-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
   # Every action is pinned to an exact release (vX.Y.Z) rather than a floating
   # major tag, so a run always uses the version recorded here. Dependabot is
   # what keeps those pins from going stale.
