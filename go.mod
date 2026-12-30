@@ -18,6 +18,7 @@ require (
 	github.com/jkaninda/njia v0.0.4
 	github.com/klauspost/compress v1.21.0
 	github.com/oschwald/geoip2-golang v1.13.0
+	github.com/oschwald/maxminddb-golang v1.13.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/redis/go-redis/v9 v9.24.1
@@ -57,7 +58,6 @@ require (
 	github.com/mattn/go-runewidth v0.0.34 // indirect
 	github.com/miekg/dns v1.1.74 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oschwald/maxminddb-golang v1.13.1 // indirect
 	github.com/pandatix/go-abnf v0.6.0 // indirect
 	github.com/pjbgf/sha1cd v0.8.0 // indirect
 	github.com/prometheus/common v0.75.0 // indirect

@@ -179,6 +179,21 @@ A single-file bind mount stays attached to the original file, so an update that
 writes a new file and renames it into place (`geoipupdate`, `mv`) never reaches the
 container.
 
+#### Which database is in use
+
+With analytics enabled, Goma also writes the loaded database's own description to the Redis
+key `<stream>:geoip` (`goma:analytics:geoip` by default), so a consumer can credit the right
+source:
+
+```json
+{"type": "DBIP-Country-Lite", "built_at": 1764547200}
+```
+
+`built_at` is in Unix seconds. The key is refreshed every minute and expires after 10 minutes, so
+it disappears when no database is loaded.
+
+#### What it powers
+
 It enriches the `country` field on events, the
 `gateway_requests_by_country_total` metric, and powers the
 [`geoBlock`](../middlewares/geo-block.md) middleware. Everything keeps working

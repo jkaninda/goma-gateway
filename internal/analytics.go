@@ -140,6 +140,7 @@ func initAnalytics(cfg AnalyticsConfig) {
 		},
 	}
 	go analytics.run()
+	go analytics.reportGeoIPLoop()
 	logger.Info("Goma analytics enabled",
 		"stream", analytics.stream, "sample", analytics.sample, "maxLen", analytics.maxLen)
 }
