@@ -62,6 +62,7 @@ type Goma struct {
 	defaultCertificate    *tls.Certificate
 	extraRouteConfig      ExtraRouteConfig
 	reloadMu              sync.Mutex
+	decrypted             decryptCache
 }
 
 // Initialize initializes the routes

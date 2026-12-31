@@ -19,6 +19,7 @@ package internal
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/jkaninda/encryptor"
 	goutils "github.com/jkaninda/go-utils"
@@ -34,56 +35,72 @@ func encryptionPassphrase() string {
 	return goutils.Env(EncryptionKeyEnv, "")
 }
 
-// decryptValue decrypts s when it is an encrypted (PGP-armored) value. Plaintext
-// values are returned unchanged so encrypted and plaintext configuration can be
-// mixed during migration. An encrypted value with no passphrase configured is an
-// error so the gateway never boots with unusable secrets.
-func decryptValue(s string) (string, error) {
+type decryptCache struct {
+	mu     sync.Mutex
+	values map[string]string
+	used   map[string]string
+}
+
+func (c *decryptCache) begin() {
+	c.used = make(map[string]string, len(c.values))
+}
+
+func (c *decryptCache) commit() {
+	c.values, c.used = c.used, nil
+}
+
+func (c *decryptCache) decrypt(s string) (string, error) {
 	if !encryptor.IsEncrypted(s) {
 		return s, nil
 	}
-	pass := encryptionPassphrase()
-	if pass == "" {
-		return "", fmt.Errorf("encrypted value found but %s is not set", EncryptionKeyEnv)
+	plain, ok := c.used[s]
+	if !ok {
+		plain, ok = c.values[s]
 	}
-	data, err := encryptor.DecryptString(s, pass)
-	if err != nil {
-		return "", fmt.Errorf("failed to decrypt value: %w", err)
+	if !ok {
+		pass := encryptionPassphrase()
+		if pass == "" {
+			return "", fmt.Errorf("encrypted value found but %s is not set", EncryptionKeyEnv)
+		}
+		data, err := encryptor.DecryptString(s, pass)
+		if err != nil {
+			return "", fmt.Errorf("failed to decrypt value: %w", err)
+		}
+		plain = string(data)
 	}
-	return string(data), nil
+	c.used[s] = plain
+	return plain, nil
 }
 
-// decryptConfig decrypts every encrypted field in the assembled configuration:
-// middleware rules and all TLS certificate/key material (gateway-level and
-// per-route). It runs once per load/reload, after all sources (main file, extra
-// config and providers) have been merged.
 func (g *Goma) decryptConfig() error {
-	if err := decryptTLSCertificates(&g.gateway.TLS); err != nil {
+	c := &g.decrypted
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.begin()
+	if err := decryptTLSCertificates(c, &g.gateway.TLS); err != nil {
 		return fmt.Errorf("gateway tls: %w", err)
 	}
 	for i := range g.dynamicRoutes {
 		route := &g.dynamicRoutes[i]
-		if err := decryptTLS(&route.TLS.Certificate); err != nil {
+		if err := decryptTLS(c, &route.TLS.Certificate); err != nil {
 			return fmt.Errorf("route %q tls: %w", route.Name, err)
 		}
 	}
 	for i := range g.dynamicMiddlewares {
-		if err := decryptMiddlewareRule(&g.dynamicMiddlewares[i]); err != nil {
+		if err := decryptMiddlewareRule(c, &g.dynamicMiddlewares[i]); err != nil {
 			return err
 		}
 	}
+	c.commit()
 	return nil
 }
 
-// decryptMiddlewareRule decrypts an encrypted middleware rule and decodes it into
-// the type-specific rule structure. Rules that were not encrypted are decoded at
-// unmarshal time and reach this function already typed, so they are left as-is.
-func decryptMiddlewareRule(m *Middleware) error {
+func decryptMiddlewareRule(c *decryptCache, m *Middleware) error {
 	raw, ok := m.Rule.(string)
 	if !ok || !encryptor.IsEncrypted(raw) {
 		return nil
 	}
-	plain, err := decryptValue(raw)
+	plain, err := c.decrypt(raw)
 	if err != nil {
 		return fmt.Errorf("middleware %q rule: %w", m.Name, err)
 	}
@@ -96,16 +113,16 @@ func decryptMiddlewareRule(m *Middleware) error {
 }
 
 // decryptTLSCertificates decrypts every TLS field in a TlsCertificates block.
-func decryptTLSCertificates(t *TlsCertificates) error {
-	if err := decryptTLS(&t.Default); err != nil {
+func decryptTLSCertificates(c *decryptCache, t *TlsCertificates) error {
+	if err := decryptTLS(c, &t.Default); err != nil {
 		return err
 	}
 	for i := range t.Certificates {
-		if err := decryptTLS(&t.Certificates[i]); err != nil {
+		if err := decryptTLS(c, &t.Certificates[i]); err != nil {
 			return err
 		}
 	}
-	clientCA, err := decryptValue(t.ClientAuth.ClientCA)
+	clientCA, err := c.decrypt(t.ClientAuth.ClientCA)
 	if err != nil {
 		return err
 	}
@@ -114,12 +131,12 @@ func decryptTLSCertificates(t *TlsCertificates) error {
 }
 
 // decryptTLS decrypts the certificate and key of a single TLS pair in place.
-func decryptTLS(t *TLS) error {
-	cert, err := decryptValue(t.Cert)
+func decryptTLS(c *decryptCache, t *TLS) error {
+	cert, err := c.decrypt(t.Cert)
 	if err != nil {
 		return fmt.Errorf("certificate: %w", err)
 	}
-	key, err := decryptValue(t.Key)
+	key, err := c.decrypt(t.Key)
 	if err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
