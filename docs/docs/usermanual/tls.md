@@ -222,6 +222,8 @@ The gateway answers `/.well-known/acme-challenge/` requests on the `web` entry p
 
 Use DNS-01 when port 80 is unavailable or for wildcard certificates. Cloudflare is currently the only supported DNS provider.
 
+An HTTP-01 provider skips wildcard hosts with a warning and still issues a certificate for the route's other hosts. To serve a wildcard host, set `tls.provider` to a DNS-01 provider, or supply the certificate yourself and set `tls.provider: none`.
+
 ```yaml
 version: 2
 gateway:
