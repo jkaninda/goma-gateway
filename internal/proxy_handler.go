@@ -23,6 +23,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,6 +120,29 @@ func (rec *responseRecorder) flushHeaders() {
 	for k, vv := range rec.header {
 		for _, v := range vv {
 			dst.Add(k, v)
+		}
+	}
+}
+
+// flushTrailers hands the client the trailers the upstream sent after its body.
+// They reach rec.header once the headers are already gone, so flushHeaders missed
+// them; without this a gRPC client never sees grpc-status.
+func (rec *responseRecorder) flushTrailers() {
+	if !rec.wroteHeader || (rec.intercept && !rec.skipBuffer) {
+		return
+	}
+	dst := rec.ResponseWriter.Header()
+	for _, names := range rec.header.Values("Trailer") {
+		for name := range strings.SplitSeq(names, ",") {
+			name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+			if vv, ok := rec.header[name]; ok {
+				dst[name] = slices.Clone(vv)
+			}
+		}
+	}
+	for k, vv := range rec.header {
+		if strings.HasPrefix(k, http.TrailerPrefix) {
+			dst[k] = slices.Clone(vv)
 		}
 	}
 }
@@ -222,6 +246,7 @@ func (p *ProxyMiddleware) Wrap(next http.Handler) http.Handler {
 
 		upstreamStart := time.Now()
 		next.ServeHTTP(rec, r)
+		rec.flushTrailers()
 		upstream := time.Since(upstreamStart) // backend round-trip (excludes gateway pre/post work)
 
 		// Resolve the client country once (GeoIP), shared by the header, the metric
