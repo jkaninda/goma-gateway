@@ -37,7 +37,10 @@ func TestMatchRouteHostAgreesWithRouter(t *testing.T) {
 	}
 	for _, pattern := range patterns {
 		router := njia.New()
-		router.Host(pattern).GET("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+		ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		if err := router.Host(pattern).GET("/", ok); err != nil {
+			t.Fatalf("register %q: %v", pattern, err)
+		}
 		for _, host := range hosts {
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req.Host = host
