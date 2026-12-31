@@ -160,6 +160,7 @@ type provider struct {
 	cacheDir           string
 	certs              map[string]*CertificateInfo
 	allowedHosts       []Domain
+	warnedHosts        map[string]bool
 	inProgressRequests map[string]bool
 	acmeInitialized    bool
 	vaultClient        *vaultPKIClient
@@ -442,9 +443,7 @@ func (cm *CertManager) AutoCertByProvider(byProvider map[string][]Domain) {
 			logger.Warn("Skipping AutoCert for unknown provider", "provider", name)
 			continue
 		}
-		p.mu.Lock()
-		p.allowedHosts = domains
-		p.mu.Unlock()
+		p.setAllowedHosts(domains)
 
 		p.startRenewalService()
 		if err := p.processCertificates(); err != nil {
@@ -473,9 +472,7 @@ func (cm *CertManager) UpdateDomainsByProvider(byProvider map[string][]Domain) {
 			logger.Debug("Provider not initialized, skipping domain update", "provider", name)
 			continue
 		}
-		p.mu.Lock()
-		p.allowedHosts = domains
-		p.mu.Unlock()
+		p.setAllowedHosts(domains)
 		logger.Debug("Updated allowed hosts", "provider", name, "count", len(domains))
 
 		go func(p *provider) {
@@ -484,6 +481,54 @@ func (cm *CertManager) UpdateDomainsByProvider(byProvider map[string][]Domain) {
 			}
 		}(p)
 	}
+}
+
+func (p *provider) setAllowedHosts(domains []Domain) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.allowedHosts = p.issuableDomains(domains)
+}
+
+// issuableDomains drops the wildcard hosts an HTTP-01 provider can never validate, since one of them fails the whole order.
+func (p *provider) issuableDomains(domains []Domain) []Domain {
+	if !p.usesHTTP01() {
+		return domains
+	}
+	out := make([]Domain, 0, len(domains))
+	for _, domain := range domains {
+		hosts := make([]string, 0, len(domain.Hosts))
+		for _, host := range domain.Hosts {
+			if !strings.ContainsAny(host, "*{") {
+				hosts = append(hosts, host)
+				continue
+			}
+			p.warnWildcardHost(domain.Name, host)
+		}
+		if len(hosts) > 0 {
+			domain.Hosts = hosts
+			out = append(out, domain)
+		}
+	}
+	return out
+}
+
+// warnWildcardHost logs once per route and host, as every configuration reload passes through here; p.mu must be held.
+func (p *provider) warnWildcardHost(route, host string) {
+	key := route + "|" + host
+	if p.warnedHosts[key] {
+		return
+	}
+	if p.warnedHosts == nil {
+		p.warnedHosts = make(map[string]bool)
+	}
+	p.warnedHosts[key] = true
+	logger.Warn("HTTP-01 cannot issue wildcard certificates, skipping host; use a dns-01 provider, or supply the certificate and set tls.provider to none",
+		"provider", p.name, "route", route, "host", host)
+}
+
+// usesHTTP01 reports whether the provider solves HTTP-01, the default when no challenge type is configured.
+func (p *provider) usesHTTP01() bool {
+	return p.cfg.Type == CertAcmeProvider && p.cfg.Acme.ChallengeType != DNS01
 }
 
 func (p *provider) processCertificates() error {
@@ -1235,11 +1280,7 @@ func (cm *CertManager) UsesHTTP01Challenge() bool {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	for _, p := range cm.providers {
-		if p.cfg.Type != CertAcmeProvider {
-			continue
-		}
-		// HTTP-01 is the default when no challenge type is configured.
-		if p.cfg.Acme.ChallengeType != DNS01 {
+		if p.usesHTTP01() {
 			return true
 		}
 	}

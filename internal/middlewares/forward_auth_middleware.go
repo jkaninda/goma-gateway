@@ -21,7 +21,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -74,7 +73,12 @@ func (f *ForwardAuth) AuthMiddleware(next http.Handler) http.Handler {
 						// before being embedded in the return URL — otherwise
 						// the sign-in page is handed an attacker-chosen
 						// destination to send the user back to.
-						currentURL := fmt.Sprintf("%s://%s%s", scheme(r), f.resolveHost(r), r.URL.RequestURI())
+						host, ok := routeHost(r, f.Hosts)
+						if !ok {
+							http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+							return
+						}
+						currentURL := fmt.Sprintf("%s://%s%s", scheme(r), host, r.URL.RequestURI())
 
 						// Encode the current URL as a query parameter
 						encodedRef := url.QueryEscape(currentURL)
@@ -269,25 +273,4 @@ func injectedName(entry string) string {
 		return destination
 	}
 	return entry
-}
-
-// resolveHost returns the host to embed in the sign-in return URL: the
-// request's own when the route allows it, and the first configured host
-// otherwise. A route with no configured hosts accepts any Host by definition.
-func (f *ForwardAuth) resolveHost(r *http.Request) string {
-	if len(f.Hosts) == 0 {
-		return r.Host
-	}
-	hostname := r.Host
-	if h, _, err := net.SplitHostPort(hostname); err == nil {
-		hostname = h
-	}
-	for _, allowed := range f.Hosts {
-		if strings.EqualFold(allowed, hostname) {
-			return r.Host
-		}
-	}
-	logger.Warn("Sign-in return host is not one of the route's configured hosts, using the first configured host",
-		"host", r.Host, "using", f.Hosts[0])
-	return f.Hosts[0]
 }

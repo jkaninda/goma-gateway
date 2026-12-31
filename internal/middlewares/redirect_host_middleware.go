@@ -71,7 +71,7 @@ func (rh *RedirectHost) target(requestHost string) (string, bool) {
 		hostname, port = h, p
 	}
 	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".")
-	if hostname == "" || net.ParseIP(hostname) != nil || !rh.servesHost(hostname) {
+	if hostname == "" || net.ParseIP(hostname) != nil || !rh.servesHost(hostname, port) {
 		return "", false
 	}
 
@@ -104,12 +104,16 @@ func (rh *RedirectHost) target(requestHost string) (string, bool) {
 	return to, true
 }
 
-func (rh *RedirectHost) servesHost(hostname string) bool {
+func (rh *RedirectHost) servesHost(hostname, port string) bool {
 	if len(rh.Hosts) == 0 {
 		return true
 	}
 	for _, h := range rh.Hosts {
-		if strings.EqualFold(strings.TrimSuffix(h, "."), hostname) {
+		// No wildcard certificate covers the extra label "www." would add to a subdomain.
+		if rh.Host == "" && rh.WWW == WWWAdd && isHostPattern(h) {
+			continue
+		}
+		if matchRouteHost(h, hostname, port) {
 			return true
 		}
 	}

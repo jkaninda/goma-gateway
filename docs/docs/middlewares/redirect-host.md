@@ -66,6 +66,9 @@ Set either `www` or `host`, not both.
 - When the route lists `hosts`, only those hosts are redirected; any other
   `Host` header is passed through, so a client cannot choose the redirect
   target.
+- A wildcard host such as `*.example.com` covers its subdomains, except with
+  `www: add`: no wildcard certificate covers `www.app.example.com`, so only
+  hosts listed by name get the prefix.
 - IP addresses and requests under `/.well-known/acme-challenge/` are passed
   through unchanged, so certificates for both names can still be issued.
 - The route must serve both names, and each needs a certificate, for the

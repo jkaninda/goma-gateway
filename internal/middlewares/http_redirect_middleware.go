@@ -19,7 +19,6 @@ package middlewares
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -70,7 +69,12 @@ func (rs *RedirectScheme) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		targetURL := rs.buildRedirectURL(r)
+		host, ok := routeHost(r, rs.Hosts)
+		if !ok {
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+		targetURL := rs.buildRedirectURL(r, host)
 		http.Redirect(w, r, targetURL, rs.redirectStatusCode())
 	})
 }
@@ -88,24 +92,6 @@ func (rs *RedirectScheme) shouldRedirect(r *http.Request) bool {
 	return true
 }
 
-func (rs *RedirectScheme) resolveHost(r *http.Request) string {
-	if len(rs.Hosts) == 0 {
-		return r.Host
-	}
-	hostname := r.Host
-	if h, _, err := net.SplitHostPort(hostname); err == nil {
-		hostname = h
-	}
-	for _, allowed := range rs.Hosts {
-		if strings.EqualFold(allowed, hostname) {
-			return r.Host
-		}
-	}
-	logger.Warn("Redirect host is not one of the route's configured hosts, using the first configured host",
-		"host", r.Host, "using", rs.Hosts[0])
-	return rs.Hosts[0]
-}
-
 // isACMEChallenge checks if the request is for an ACME challenge
 func (rs *RedirectScheme) isACMEChallenge(r *http.Request) bool {
 	return strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/")
@@ -120,9 +106,7 @@ func (rs *RedirectScheme) redirectStatusCode() int {
 }
 
 // buildRedirectURL constructs the target URL with the new scheme.
-func (rs *RedirectScheme) buildRedirectURL(r *http.Request) string {
-	host := rs.resolveHost(r)
-
+func (rs *RedirectScheme) buildRedirectURL(r *http.Request, host string) string {
 	// Handle custom port
 	if rs.Port != 0 {
 		// Remove existing port if present
