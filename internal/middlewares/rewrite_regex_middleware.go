@@ -18,6 +18,7 @@
 package middlewares
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -72,6 +73,14 @@ func (regex *RewriteRegex) RewriteRegexMiddleware(next http.Handler) http.Handle
 		// containing $1 is not treated as a group reference).
 		rewrittenURL = injectTokens(rewrittenURL, r.Header, r.URL.Query())
 
+		// Ingress canonicalization has already run, so nothing downstream would resolve these.
+		if hasDotSegment(rewrittenURL) {
+			logger.Warn("Rejected request whose rewritten path contains a dot segment",
+				"from", originalURL, "to", rewrittenURL, "client_ip", RealIP(r))
+			RespondWithError(w, r, http.StatusBadRequest, fmt.Sprintf("%d %s", http.StatusBadRequest, http.StatusText(http.StatusBadRequest)), nil, getContentType(r))
+			return
+		}
+
 		r.URL.Path = rewrittenURL
 
 		// Ensure the URL is properly formatted
@@ -84,9 +93,8 @@ func (regex *RewriteRegex) RewriteRegexMiddleware(next http.Handler) http.Handle
 
 // injectTokens replaces {{goma.headers.<Name>}} and {{goma.query.<Name>}}
 // placeholders with the matching incoming request header or query value (empty
-// string when absent). Values are path-escaped so an attacker-controlled header
-// or query value expands to a single path segment and cannot inject additional
-// path structure (e.g. "../" traversal or extra "/" separators).
+// string when absent). Values are path-escaped so they cannot add "/" separators;
+// "." and ".." survive escaping and are caught by hasDotSegment.
 func injectTokens(s string, headers http.Header, query url.Values) string {
 	if !strings.Contains(s, "{{") {
 		return s
@@ -104,4 +112,15 @@ func injectTokens(s string, headers http.Header, query url.Values) string {
 		}
 		return url.PathEscape(value)
 	})
+}
+
+// hasDotSegment reports whether p has a "." or ".." segment, ignoring path parameters as Servlet containers do.
+func hasDotSegment(p string) bool {
+	for segment := range strings.SplitSeq(p, "/") {
+		name, _, _ := strings.Cut(segment, ";")
+		if name == "." || name == ".." {
+			return true
+		}
+	}
+	return false
 }

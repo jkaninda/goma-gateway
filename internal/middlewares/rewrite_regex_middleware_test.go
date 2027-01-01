@@ -127,3 +127,52 @@ func TestRewriteRegexInjectsToken(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteRegexRejectsDotSegments(t *testing.T) {
+	const (
+		workspacePattern = `^/v2/[^/]+/(.*)`
+		headerToken      = `/v2/{{goma.headers.X-Workspace-Id}}/$1`
+	)
+	cases := []struct {
+		name        string
+		pattern     string
+		replacement string
+		path        string
+		header      string
+		wantStatus  int
+	}{
+		{"header parent segment", workspacePattern, headerToken, "/v2/acme/admin", "..", http.StatusBadRequest},
+		{"header current segment", workspacePattern, headerToken, "/v2/acme/admin", ".", http.StatusBadRequest},
+		{"query parent segment", workspacePattern, `/v2/{{goma.query.workspace}}/$1`, "/v2/acme/admin?workspace=..", "", http.StatusBadRequest},
+		{"encoded query parent segment", workspacePattern, `/v2/{{goma.query.workspace}}/$1`, "/v2/acme/admin?workspace=%2E%2E", "", http.StatusBadRequest},
+		{"dots split between literal and token", workspacePattern, `/v2/.{{goma.headers.X-Workspace-Id}}/$1`, "/v2/acme/admin", ".", http.StatusBadRequest},
+		{"trailing token", `^/v2/.*`, `/v2/{{goma.headers.X-Workspace-Id}}`, "/v2/acme", "..", http.StatusBadRequest},
+		{"capture group", `^/files(.*)`, `/static/$1`, "/files../secret", "", http.StatusBadRequest},
+		{"capture group with path parameter", `^/files(.*)`, `/static/$1`, "/files..;x/secret", "", http.StatusBadRequest},
+		{"dots inside a name", workspacePattern, headerToken, "/v2/acme/app..min.js", "v1.2", http.StatusOK},
+		{"three dots", workspacePattern, headerToken, "/v2/acme/admin", "...", http.StatusOK},
+		{"dotfile", workspacePattern, headerToken, "/v2/acme/.well-known/x", "ws_1", http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := &RewriteRegex{Pattern: tc.pattern, Replacement: tc.replacement}
+			reached := false
+			h := rr.RewriteRegexMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			if tc.header != "" {
+				req.Header.Set("X-Workspace-Id", tc.header)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if wantReached := tc.wantStatus == http.StatusOK; reached != wantReached {
+				t.Errorf("next handler reached = %v, want %v", reached, wantReached)
+			}
+		})
+	}
+}

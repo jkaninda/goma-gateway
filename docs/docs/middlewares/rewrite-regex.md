@@ -45,11 +45,19 @@ Notes:
 
 - Whitespace inside the braces is tolerated, e.g. `{{ goma.query.workspace }}`.
 - A missing header or query parameter resolves to an empty string.
-- Token values are URL-path-escaped, so each token always expands to a **single
-  path segment**. A client-supplied value such as `../../admin` cannot inject
-  extra `/` separators or traverse the path — it becomes `..%2F..%2Fadmin`.
+- Token values are URL-path-escaped, so a token cannot add extra `/` separators:
+  `../../admin` becomes `..%2F..%2Fadmin`.
+- If the rewritten path contains a `.` or `..` segment, whether it comes from a
+  token, a capture group or the `replacement` itself, the request is rejected
+  with `400 Bad Request`.
 - Tokens are expanded **after** the regex replacement, so a header or query value
   containing `$1` is never treated as a capture-group reference.
+
+:::warning
+Clients control header and query values, and can omit them. Do not rely on a token
+to isolate tenants unless an authentication middleware or the upstream verifies
+that the caller may use that value.
+:::
 
 ```yaml
 middlewares:
