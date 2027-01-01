@@ -45,8 +45,8 @@ Notes:
 
 - Whitespace inside the braces is tolerated, e.g. `{{ goma.query.workspace }}`.
 - A missing header or query parameter resolves to an empty string.
-- Token values are URL-path-escaped, so a token cannot add extra `/` separators:
-  `../../admin` becomes `..%2F..%2Fadmin`.
+- Token values are URL-path-escaped once: `a b` reaches the upstream as `a%20b`.
+- A token value containing `/` or `\` is rejected with `400 Bad Request`.
 - If the rewritten path contains a `.` or `..` segment, whether it comes from a
   token, a capture group or the `replacement` itself, the request is rejected
   with `400 Bad Request`.

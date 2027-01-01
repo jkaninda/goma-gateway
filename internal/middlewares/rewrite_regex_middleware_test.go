@@ -19,6 +19,8 @@ package middlewares
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"testing"
 )
 
@@ -90,21 +92,6 @@ func TestRewriteRegexInjectsToken(t *testing.T) {
 			header:      map[string]string{"X-Workspace-Id": "ws_1"},
 			want:        "/v2/ws_1/prod/x",
 		},
-		{
-			name:        "header value with path separators is escaped to a single segment",
-			pattern:     `^/v2/[^/]+/(.*)`,
-			replacement: `/v2/{{goma.headers.X-Workspace-Id}}/$1`,
-			path:        "/v2/acme/x",
-			header:      map[string]string{"X-Workspace-Id": "../../admin"},
-			want:        "/v2/..%2F..%2Fadmin/x",
-		},
-		{
-			name:        "query value with path separators is escaped to a single segment",
-			pattern:     `^/v2/[^/]+/(.*)`,
-			replacement: `/v2/{{goma.query.workspace}}/$1`,
-			path:        "/v2/acme/x?workspace=%2E%2E%2Fadmin",
-			want:        "/v2/..%2Fadmin/x",
-		},
 	}
 
 	for _, tc := range cases {
@@ -128,7 +115,7 @@ func TestRewriteRegexInjectsToken(t *testing.T) {
 	}
 }
 
-func TestRewriteRegexRejectsDotSegments(t *testing.T) {
+func TestRewriteRegexRejectsPathInjection(t *testing.T) {
 	const (
 		workspacePattern = `^/v2/[^/]+/(.*)`
 		headerToken      = `/v2/{{goma.headers.X-Workspace-Id}}/$1`
@@ -147,6 +134,10 @@ func TestRewriteRegexRejectsDotSegments(t *testing.T) {
 		{"encoded query parent segment", workspacePattern, `/v2/{{goma.query.workspace}}/$1`, "/v2/acme/admin?workspace=%2E%2E", "", http.StatusBadRequest},
 		{"dots split between literal and token", workspacePattern, `/v2/.{{goma.headers.X-Workspace-Id}}/$1`, "/v2/acme/admin", ".", http.StatusBadRequest},
 		{"trailing token", `^/v2/.*`, `/v2/{{goma.headers.X-Workspace-Id}}`, "/v2/acme", "..", http.StatusBadRequest},
+		{"header with separators", workspacePattern, headerToken, "/v2/acme/admin", "../../admin", http.StatusBadRequest},
+		{"header with backslash", workspacePattern, headerToken, "/v2/acme/admin", `a\b`, http.StatusBadRequest},
+		{"header parent segment with path parameter", workspacePattern, headerToken, "/v2/acme/admin", "..;x", http.StatusBadRequest},
+		{"query with encoded separator", workspacePattern, `/v2/{{goma.query.workspace}}/$1`, "/v2/acme/x?workspace=a%2Fadmin", "", http.StatusBadRequest},
 		{"capture group", `^/files(.*)`, `/static/$1`, "/files../secret", "", http.StatusBadRequest},
 		{"capture group with path parameter", `^/files(.*)`, `/static/$1`, "/files..;x/secret", "", http.StatusBadRequest},
 		{"dots inside a name", workspacePattern, headerToken, "/v2/acme/app..min.js", "v1.2", http.StatusOK},
@@ -172,6 +163,42 @@ func TestRewriteRegexRejectsDotSegments(t *testing.T) {
 			}
 			if wantReached := tc.wantStatus == http.StatusOK; reached != wantReached {
 				t.Errorf("next handler reached = %v, want %v", reached, wantReached)
+			}
+		})
+	}
+}
+
+func TestRewriteRegexEscapesTokenOnce(t *testing.T) {
+	var got string
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.RequestURI }))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(target) }}
+
+	cases := []struct {
+		name, path, value, want string
+	}{
+		{"space", "/v2/acme/x", "a b", "/v2/a%20b/x"},
+		{"percent", "/v2/acme/x", "100%", "/v2/100%25/x"},
+		{"already encoded value stays literal", "/v2/acme/x", "%2e%2e", "/v2/%252e%252e/x"},
+		{"query and fragment delimiters", "/v2/acme/x", "a?b#c", "/v2/a%3Fb%23c/x"},
+		{"path parameter delimiter", "/v2/acme/x", "a;b", "/v2/a%3Bb/x"},
+		{"non-ASCII", "/v2/acme/x", "é", "/v2/%C3%A9/x"},
+		{"escaped capture group", "/v2/acme/my%20file%25", "a b", "/v2/a%20b/my%20file%25"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := &RewriteRegex{Pattern: `^/v2/[^/]+/(.*)`, Replacement: `/v2/{{goma.headers.X-Workspace-Id}}/$1`}
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("X-Workspace-Id", tc.value)
+			rec := httptest.NewRecorder()
+			got = ""
+			rr.RewriteRegexMiddleware(proxy).ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || got != tc.want {
+				t.Errorf("status %d, upstream received %q, want %q", rec.Code, got, tc.want)
 			}
 		})
 	}
